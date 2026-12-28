@@ -409,7 +409,18 @@ async def send_log_event(bot, html_text: str):
     chat_id = get_logger_id()
     if not chat_id:
         return
+    media_id = get_setting("logger_media_id")
+    media_type = get_setting("logger_media_type") or "photo"
     try:
+        if media_id:
+            if media_type == "video":
+                await bot.send_video(chat_id=chat_id, video=media_id, caption=html_text, parse_mode=ParseMode.HTML)
+                return
+            if media_type == "animation":
+                await bot.send_animation(chat_id=chat_id, animation=media_id, caption=html_text, parse_mode=ParseMode.HTML)
+                return
+            await bot.send_photo(chat_id=chat_id, photo=media_id, caption=html_text, parse_mode=ParseMode.HTML)
+            return
         await bot.send_message(
             chat_id=chat_id,
             text=html_text,
@@ -881,7 +892,7 @@ def owner_panel_text() -> str:
         f"{ego_font('GitHub Linked')}: <code>{count_users()}</code>  •  {ego_font('Ai Keys')}: <code>{count_ai_users()}</code>\n"
         f"{ego_font('Server Ai')}: <code>{srv_ai}</code>\n"
         f"{ego_font('Start Banner')}: <code>{has_pic}</code>  •  {ego_font('Maint')}: <code>{maint}</code>\n"
-        f"{ego_font('Logger')}: <code>{get_logger_id() or 'OFF'}</code>\n"
+        f"{ego_font('Logger')}: <code>{get_logger_id() or 'OFF'}</code>  •  {ego_font('Log Pic')}: <code>{'SET' if get_setting('logger_media_id') else 'OFF'}</code>\n"
         f"{ego_font('Db Size')}: <code>{db_kb} KB</code>  •  {ego_font('Uptime')}: <code>{fmt_uptime()}</code>"
         f"</blockquote>\n\n"
         f"<b>{ego_font('Commands')}:</b> <code>/owner</code>  <code>/broadcast</code>  <code>/users</code>  <code>/ban</code>  <code>/unban</code>  <code>/maint</code>  <code>/backup</code>  <code>/setlogger</code>"
@@ -904,7 +915,7 @@ def owner_panel_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(ego_font("Ban / Unban"), callback_data="owner_ban_menu"),
         ],
         [
-            InlineKeyboardButton(ego_font("Set Logger"), callback_data="owner_set_logger"),
+            btn(ego_font("Logger Settings"), callback_data="owner_logger_menu", style="primary"),
             InlineKeyboardButton(ego_font("Export Backup"), callback_data="owner_backup"),
         ],
         [
@@ -2158,6 +2169,70 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             owner_panel_kb(),
         )
 
+    if data == "owner_logger_menu":
+        if not is_owner_id(uid):
+            return
+        lid = get_logger_id()
+        lpic = "SET" if get_setting("logger_media_id") else "OFF"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Logger Settings')}</b>\n\n"
+            f"<blockquote>"
+            f"{ego_font('Logger Id')}: <code>{lid or 'OFF'}</code>\n"
+            f"{ego_font('Logger Pic')}: <code>{lpic}</code>"
+            f"</blockquote>\n\n"
+            "<i>Bot Start &amp; New User alerts use this chat ID and banner.</i>",
+            InlineKeyboardMarkup([
+                [btn(ego_font("Set Logger Id"), callback_data="owner_set_logger", style="primary"), btn(ego_font("Set Logger Pic"), callback_data="owner_set_log_media", style="success")],
+                [btn(ego_font("Clear Logger Pic"), callback_data="owner_clear_log_media", style="danger"), btn(ego_font("Test Log"), callback_data="owner_test_logger")],
+                [btn(ego_font("Turn Off Logger"), callback_data="owner_off_logger", style="danger")],
+                [btn(ego_font("Back to Owner"), callback_data="owner_panel")],
+            ]),
+        )
+
+    if data == "owner_set_log_media":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = "owner_logger_media"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Send Logger Banner')}</b>\n\nSend any Photo, GIF, or Video to use in Logger alerts.\nSend /cancel to abort.",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="owner_logger_menu", style="danger")]]),
+        )
+
+    if data == "owner_clear_log_media":
+        if not is_owner_id(uid):
+            return
+        set_setting("logger_media_id", None)
+        set_setting("logger_media_type", None)
+        return await _send_or_edit(
+            q.message,
+            "Logger banner cleared.\n\n" + owner_panel_text(),
+            owner_panel_kb(),
+        )
+
+    if data == "owner_off_logger":
+        if not is_owner_id(uid):
+            return
+        set_setting("logger_id", "0")
+        return await _send_or_edit(
+            q.message,
+            "Logger turned <b>OFF</b>.\n\n" + owner_panel_text(),
+            owner_panel_kb(),
+        )
+
+    if data == "owner_test_logger":
+        if not is_owner_id(uid):
+            return
+        lid = get_logger_id()
+        if not lid:
+            return await q.message.reply_text("Logger ID is OFF. Set it first.")
+        await send_log_event(
+            context.bot,
+            f"<b>✦ {ego_font('Logger Test')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n<blockquote>{ego_font('Logger is connected and working properly.')}</blockquote>",
+        )
+        return await q.message.reply_text(f"Test log sent to <code>{lid}</code>.", parse_mode=ParseMode.HTML)
+
     if data == "owner_set_logger":
         if not is_owner_id(uid):
             return
@@ -3003,6 +3078,23 @@ async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
             set_setting("start_media_id", msg.animation.file_id)
             set_setting("start_media_type", "animation")
         return await msg.reply_text("Start banner saved. Send /start to preview.", reply_markup=owner_panel_kb())
+
+    if mode == "owner_logger_media":
+        sess["awaiting"] = None
+        if msg.photo:
+            set_setting("logger_media_id", msg.photo[-1].file_id)
+            set_setting("logger_media_type", "photo")
+        elif msg.video:
+            set_setting("logger_media_id", msg.video.file_id)
+            set_setting("logger_media_type", "video")
+        elif msg.animation:
+            set_setting("logger_media_id", msg.animation.file_id)
+            set_setting("logger_media_type", "animation")
+        return await msg.reply_text(
+            "Logger banner saved. Tap <b>Logger Settings → Test Log</b> to preview.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
 
     if mode == "owner_broadcast":
         sess["awaiting"] = None

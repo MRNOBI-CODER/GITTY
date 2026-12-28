@@ -80,7 +80,7 @@ SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
 
 OWNER_URL = os.getenv("OWNER_URL", "https://t.me/EGOxCORE")
 SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/+AgPZ1wy5MbkzMWZl")
-UPDATES_URL = os.getenv("UPDATES_URL", "https://t.me/+PeEhQeOr2CBhY2Y1")
+UPDATES_URL = os.getenv("UPDATES_URL", "https://t.me/EGOxNETWORKS")
 
 if not BOT_TOKEN:
     raise SystemExit("ERROR: Set BOT_TOKEN environment variable first.")
@@ -1431,16 +1431,18 @@ def has_any_ai_key(uid: int) -> bool:
 def ai_status_label(uid: int) -> str:
     up, uk = get_user_ai_key(uid)
     if uk:
-        return f"Your {up.title() or 'AI'} key"
-    if GEMINI_API_KEY:
-        return "Gemini (server)"
-    if GROQ_API_KEY:
-        return "Groq (server)"
+        return f"Personal {up.title() or 'AI'}"
+    if GEMINI_API_KEY or GROQ_API_KEY:
+        return "EGO AI (Active)"
     return "Not configured"
 
 
 async def _call_gemini(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    if api_key.startswith("AQ."):
+        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{GEMINI_MODEL}:generateContent"
+    else:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -1448,17 +1450,17 @@ async def _call_gemini(api_key: str, prompt: str, system: str) -> tuple[bool, st
     }
     timeout = aiohttp.ClientTimeout(total=45)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=payload) as resp:
+        async with session.post(url, headers=headers, json=payload) as resp:
             data = await resp.json(content_type=None)
             if resp.status != 200:
                 msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
-                return False, f"Gemini error: {msg}"
+                return False, f"AI error: {msg}"
             cands = data.get("candidates") or []
             if not cands:
-                return False, "Gemini returned no response."
+                return False, "AI returned no response."
             parts = (cands[0].get("content") or {}).get("parts") or []
             text = "".join(p.get("text", "") for p in parts).strip()
-            return (True, text) if text else (False, "Gemini returned empty text.")
+            return (True, text) if text else (False, "AI returned empty text.")
 
 
 async def _call_groq(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
@@ -1552,10 +1554,12 @@ async def fetch_repo_snapshot(token: str, repo: str, branch: str) -> str:
 def ai_studio_text(uid: int, sess: dict) -> str:
     repo_lbl = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None selected</i>"
     return (
-        "<b>AI Studio — 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
-        f"Engine: <code>{esc(ai_status_label(uid))}</code>\n"
-        f"Active repo: {repo_lbl}\n\n"
-        "Generate a README, audit your repo for bugs/secrets, ask coding questions, or auto-write commit messages."
+        f"<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ  •  {ego_font('Ai Studio')}</b>\n\n"
+        f"<blockquote>"
+        f"{ego_font('Engine')}: <code>{esc(ai_status_label(uid))}</code>\n"
+        f"{ego_font('Active Repo')}: {repo_lbl}\n\n"
+        "Generate READMEs, audit repos for bugs &amp; leaks, ask coding questions, or auto-write commit messages."
+        f"</blockquote>"
     )
 
 
@@ -1563,16 +1567,16 @@ def ai_studio_kb(uid: int, sess: dict) -> InlineKeyboardMarkup:
     rows = []
     if sess.get("repo"):
         rows.append([
-            InlineKeyboardButton("Auto README", callback_data="ai_readme"),
-            InlineKeyboardButton("Repo Audit", callback_data="ai_audit"),
+            btn(ego_font("Auto Readme"), callback_data="ai_readme", style="success"),
+            btn(ego_font("Repo Audit"), callback_data="ai_audit", style="primary"),
         ])
+    ask_row = [btn(f"✦ {ego_font('Ask Ai')}", callback_data="ai_ask", style="primary")]
+    if (not GEMINI_API_KEY and not GROQ_API_KEY) or is_owner_id(uid):
+        ask_row.append(btn(ego_font("Ai Key"), callback_data="ai_key_menu"))
+    rows.append(ask_row)
     rows.append([
-        InlineKeyboardButton("Ask AI", callback_data="ai_ask"),
-        InlineKeyboardButton("AI Key", callback_data="ai_key_menu"),
-    ])
-    rows.append([
-        InlineKeyboardButton("Back to Repo" if sess.get("repo") else "Repositories", callback_data="repo_dash" if sess.get("repo") else "repos:0"),
-        InlineKeyboardButton("Home", callback_data="home"),
+        btn(ego_font("Back to Repo" if sess.get("repo") else "Repositories"), callback_data="repo_dash" if sess.get("repo") else "repos:0"),
+        btn(ego_font("Home"), callback_data="home"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -2039,16 +2043,17 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "token_help":
         return await _send_or_edit(
             q.message,
-            "<b>How to get a GitHub Token (10 sec)</b>\n\n"
+            f"<b>{ego_font('How to get a GitHub Token (10 sec)')}</b>\n\n"
+            "<blockquote>"
             "1. Tap <b>Generate Token (1-Tap)</b> below (<code>repo</code> &amp; <code>workflow</code> pre-selected).\n"
             "2. Scroll down and tap <b>Generate token</b>.\n"
             "3. Copy the <code>ghp_...</code> token.\n"
-            "4. Tap <b>Connect GitHub Token</b> and paste it here (message auto-deletes).\n\n"
-            f"<i>Users: {count_bot_users()}  •  Connected: {count_users()}</i>",
+            "4. Tap <b>Connect GitHub Token</b> and paste it here (message auto-deletes)."
+            "</blockquote>",
             InlineKeyboardMarkup([
-                [InlineKeyboardButton("Generate Token (1-Tap)", url=TOKEN_CREATE_URL)],
-                [InlineKeyboardButton("Connect GitHub Token", callback_data="login")],
-                [InlineKeyboardButton("Home", callback_data="home")],
+                [btn(ego_font("Generate Token (1-Tap)"), url=TOKEN_CREATE_URL, style="success")],
+                [btn(ego_font("Connect GitHub Token"), callback_data="login", style="primary")],
+                [btn(ego_font("Home"), callback_data="home")],
             ]),
         )
 
@@ -2529,7 +2534,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         sess["awaiting"] = None
-        if txt.startswith("AIza"):
+        if txt.startswith("AIza") or txt.startswith("AQ."):
             prov = "gemini"
         elif txt.startswith("gsk_"):
             prov = "groq"
@@ -2909,7 +2914,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v6.0 Ultimate Online")
+        self.wfile.write(b"EGO-GITBOT v6.1 Ultimate Online")
 
     def log_message(self, format, *args):
         return
@@ -2981,7 +2986,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v6.0 (Colored Buttons + Full Control Panel + AI) started! OWNER_ID=%s PORT=%s", OWNER_ID, PORT)
+    log.info("EGO-GITBOT v6.1 (Vertex+Studio AI + @EGOxNETWORKS) started! OWNER_ID=%s PORT=%s", OWNER_ID, PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

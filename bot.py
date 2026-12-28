@@ -1,0 +1,2989 @@
+#!/usr/bin/env python3
+"""
+𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ v6.0 — Multi-User GitHub Manager (Colored Buttons + Full Control Panel + AI)
+Built for EGO NETWORKS (@EGOxCORE)
+
+Clean, minimal UX (zero clutter):
+- First-time /start Language Selector: English / हिन्दी / Hinglish / Русский
+- Sleek Welcome screen: Connect GitHub Token | Help • Language | Owner • Support • Updates
+- Multi-User Encrypted Token Storage (SQLite + HMAC-SHA256 keystream; token msg auto-deleted)
+- Owner Panel (OWNER_ID only): Start Pic/GIF/Video Banner, Clear, Broadcast to ALL users, Stats
+- Full Repo Dashboard: Files, Pending Upload Queue (+N pending -> 1 atomic commit), New file,
+  Branches, Commits, Issues, Pull requests, Actions, Releases, Collaborators, README,
+  Star, Fork, Repo ZIP Download, Settings (Public/Private/Delete), Open on GitHub.
+- Auto-cleans phone duplicate suffixes like "index (1).html" -> "index.html".
+- Optional [skip ci] toggle per user.
+- Built-in lightweight HTTP health server for Render / Koyeb free tier.
+"""
+
+import asyncio
+import inspect
+import base64
+import time
+import hashlib
+import hmac
+import io
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import quote
+
+import aiohttp
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+log = logging.getLogger("EGO-GITBOT-V6")
+BOT_START_TS = time.time()
+
+def _load_dotenv_file(path: str = ".env"):
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_dotenv_file()
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "0").strip() or "0")
+PORT = int(os.getenv("PORT", "8080"))
+DB_PATH = os.getenv("DB_PATH", "ego_gitbot.db")
+SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
+
+OWNER_URL = os.getenv("OWNER_URL", "https://t.me/EGOxCORE")
+SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/+AgPZ1wy5MbkzMWZl")
+UPDATES_URL = os.getenv("UPDATES_URL", "https://t.me/+PeEhQeOr2CBhY2Y1")
+
+if not BOT_TOKEN:
+    raise SystemExit("ERROR: Set BOT_TOKEN environment variable first.")
+
+GH_API = "https://api.github.com"
+TOKEN_CREATE_URL = "https://github.com/settings/tokens/new?scopes=repo,workflow&description=EGO-GITBOT"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+
+# ---------------------------------------------------------------------------
+# Minimal Multi-Language Copy
+# ---------------------------------------------------------------------------
+LANGS = {
+    "en": {
+        "welcome_guest": (
+            "<b>Welcome to 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+            "Connect your GitHub token to manage repositories, upload files or ZIPs, "
+            "and run Actions directly from Telegram.\n\n"
+            "<i>Tokens are encrypted per user and your message is auto-deleted.</i>"
+        ),
+        "connect_btn": "Connect GitHub Token",
+        "help_btn": "Help",
+        "lang_btn": "Language",
+        "owner_btn": "Owner",
+        "support_btn": "Support",
+        "updates_btn": "Updates",
+        "send_token": (
+            "<b>Send your GitHub Classic Token (<code>ghp_...</code>)</b>\n\n"
+            "Required scopes: <code>repo</code> and <code>workflow</code>\n"
+            "Your message will be deleted immediately after saving.\n\n"
+            "Send /cancel to abort."
+        ),
+        "connected": "Connected as <b>@{login}</b>. Token message deleted.",
+        "repos_btn": "Repositories",
+        "new_repo_btn": "New Repo",
+        "dash_btn": "Open Dashboard",
+        "logout_btn": "Logout",
+        "switch_btn": "Switch Token",
+    },
+    "hi": {
+        "welcome_guest": (
+            "<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ में आपका स्वागत है</b>\n\n"
+            "अपने GitHub repos, files/ZIP uploads, और Actions को सीधे Telegram से मैनेज करने के लिए "
+            "अपना GitHub token कनेक्ट करें।\n\n"
+            "<i>आपका token एन्क्रिप्टेड रहता है और मैसेज तुरंत डिलीट हो जाता है।</i>"
+        ),
+        "connect_btn": "GitHub Token कनेक्ट करें",
+        "help_btn": "मदद",
+        "lang_btn": "भाषा",
+        "owner_btn": "Owner",
+        "support_btn": "Support",
+        "updates_btn": "Updates",
+        "send_token": (
+            "<b>अपना GitHub Classic Token (<code>ghp_...</code>) भेजें</b>\n\n"
+            "जरूरी scopes: <code>repo</code> और <code>workflow</code>\n"
+            "सेव होते ही आपका मैसेज तुरंत डिलीट हो जाएगा।\n\n"
+            "रद्द करने के लिए /cancel भेजें।"
+        ),
+        "connected": "<b>@{login}</b> के रूप में कनेक्ट हो गया। Token मैसेज डिलीट कर दिया गया।",
+        "repos_btn": "Repositories",
+        "new_repo_btn": "नया Repo",
+        "dash_btn": "Dashboard खोलें",
+        "logout_btn": "लॉगआउट",
+        "switch_btn": "Token बदलें",
+    },
+    "hinglish": {
+        "welcome_guest": (
+            "<b>Welcome to 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+            "Apne GitHub repos, files/ZIP upload, aur Actions seedha Telegram se manage karne ke liye "
+            "apna GitHub token connect karo.\n\n"
+            "<i>Token encrypted rehta hai aur aapka message turant auto-delete ho jata hai.</i>"
+        ),
+        "connect_btn": "Connect GitHub Token",
+        "help_btn": "Help",
+        "lang_btn": "Language",
+        "owner_btn": "Owner",
+        "support_btn": "Support",
+        "updates_btn": "Updates",
+        "send_token": (
+            "<b>Apna GitHub Classic Token (<code>ghp_...</code>) bhejo</b>\n\n"
+            "Required scopes: <code>repo</code> aur <code>workflow</code>\n"
+            "Save hote hi aapka message turant delete ho jayega.\n\n"
+            "Cancel karne ke liye /cancel bhejo."
+        ),
+        "connected": "<b>@{login}</b> connect ho gaya. Token message auto-delete kar diya.",
+        "repos_btn": "Repositories",
+        "new_repo_btn": "New Repo",
+        "dash_btn": "Open Dashboard",
+        "logout_btn": "Logout",
+        "switch_btn": "Switch Token",
+    },
+    "ru": {
+        "welcome_guest": (
+            "<b>Добро пожаловать в 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+            "Подключите токен GitHub, чтобы управлять репозиториями, файлами, ZIP и Actions прямо из Telegram.\n\n"
+            "<i>Токены шифруются, сообщение удаляется автоматически.</i>"
+        ),
+        "connect_btn": "Подключить GitHub Token",
+        "help_btn": "Помощь",
+        "lang_btn": "Язык",
+        "owner_btn": "Владелец",
+        "support_btn": "Поддержка",
+        "updates_btn": "Обновления",
+        "send_token": (
+            "<b>Отправьте ваш GitHub Classic Token (<code>ghp_...</code>)</b>\n\n"
+            "Права: <code>repo</code> и <code>workflow</code>\n"
+            "Сообщение будет удалено сразу после сохранения."
+        ),
+        "connected": "Подключено как <b>@{login}</b>. Сообщение удалено.",
+        "repos_btn": "Репозитории",
+        "new_repo_btn": "Новый репо",
+        "dash_btn": "Панель репо",
+        "logout_btn": "Выйти",
+        "switch_btn": "Сменить токен",
+    },
+}
+
+
+def tr(lang: str, key: str) -> str:
+    return LANGS.get(lang or "en", LANGS["en"]).get(key, LANGS["en"][key])
+
+
+# ---------------------------------------------------------------------------
+# At-Rest Token Encryption + SQLite Storage (stdlib only)
+# ---------------------------------------------------------------------------
+def _load_master_key() -> bytes:
+    env_key = os.getenv("MASTER_SECRET", "").strip()
+    if env_key:
+        return hashlib.sha256(env_key.encode("utf-8")).digest()
+    if os.path.exists(SECRET_FILE):
+        with open(SECRET_FILE, "rb") as f:
+            raw = f.read().strip()
+            if len(raw) >= 32:
+                return hashlib.sha256(raw).digest()
+    raw = secrets.token_bytes(32)
+    with open(SECRET_FILE, "wb") as f:
+        f.write(raw)
+    try:
+        os.chmod(SECRET_FILE, 0o600)
+    except Exception:
+        pass
+    return hashlib.sha256(raw).digest()
+
+
+MASTER_KEY = _load_master_key()
+
+
+def _keystream(nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hmac.new(MASTER_KEY, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_token(plain: str) -> str:
+    data = plain.encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    ct = bytes(a ^ b for a, b in zip(data, _keystream(nonce, len(data))))
+    tag = hmac.new(MASTER_KEY, nonce + ct, hashlib.sha256).digest()[:16]
+    return base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
+
+
+def decrypt_token(blob: str) -> str:
+    raw = base64.urlsafe_b64decode(blob.encode("ascii"))
+    nonce, tag, ct = raw[:16], raw[16:32], raw[32:]
+    expected = hmac.new(MASTER_KEY, nonce + ct, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, expected):
+        raise ValueError("Token integrity check failed")
+    return bytes(a ^ b for a, b in zip(ct, _keystream(nonce, len(ct)))).decode("utf-8")
+
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                gh_login TEXT,
+                enc_token TEXT NOT NULL,
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_users (
+                user_id INTEGER PRIMARY KEY,
+                first_name TEXT,
+                username TEXT,
+                lang TEXT DEFAULT '',
+                joined_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+            """
+        )
+        # Auto-migrate older DB schemas cleanly
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(bot_users)").fetchall()]
+        if "lang" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN lang TEXT DEFAULT ''")
+        if "last_repo" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN last_repo TEXT DEFAULT ''")
+        if "last_branch" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN last_branch TEXT DEFAULT 'main'")
+        if "skip_ci" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN skip_ci INTEGER DEFAULT 0")
+        if "ai_provider" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN ai_provider TEXT DEFAULT ''")
+        if "enc_ai_key" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN enc_ai_key TEXT DEFAULT ''")
+        if "banned" not in cols:
+            conn.execute("ALTER TABLE bot_users ADD COLUMN banned INTEGER DEFAULT 0")
+        conn.commit()
+
+
+
+def is_banned(uid: int) -> bool:
+    if is_owner_id(uid):
+        return False
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT banned FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+    return bool(row and row[0])
+
+
+def set_banned(uid: int, flag: bool):
+    if is_owner_id(uid):
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO bot_users (user_id, banned) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET banned=excluded.banned",
+            (uid, 1 if flag else 0),
+        )
+        conn.commit()
+
+
+def count_banned() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM bot_users WHERE banned=1").fetchone()
+    return int(row[0] if row else 0)
+
+
+def count_ai_users() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM bot_users WHERE enc_ai_key != ''").fetchone()
+    return int(row[0] if row else 0)
+
+
+def get_recent_users(limit: int = 20) -> list[tuple]:
+    with sqlite3.connect(DB_PATH) as conn:
+        return conn.execute(
+            """
+            SELECT b.user_id, b.first_name, b.username, b.banned, u.gh_login
+            FROM bot_users b
+            LEFT JOIN users u ON u.user_id = b.user_id
+            ORDER BY b.joined_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+
+def is_maintenance() -> bool:
+    return get_setting("maintenance_mode") == "1"
+
+
+def maintenance_text() -> str:
+    return (
+        f"<b>{ego_font('Maintenance Mode')}</b>\n\n"
+        f"<blockquote>{ego_font('Bot is temporarily under upgrade.')}\n"
+        f"{ego_font('Please try again in a few minutes.')}</blockquote>\n\n"
+        "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs</b>"
+    )
+
+def is_owner_id(uid: int) -> bool:
+    return bool(OWNER_ID and uid == OWNER_ID)
+
+
+def touch_bot_user(user):
+    if not user:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO bot_users (user_id, first_name, username)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              first_name=excluded.first_name,
+              username=excluded.username
+            """,
+            (user.id, user.first_name or "", user.username or ""),
+        )
+        conn.commit()
+
+
+def get_user_lang(uid: int) -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT lang FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+    return (row[0] or "") if row else ""
+
+
+
+def save_user_prefs(uid: int, repo: str | None = None, branch: str | None = None, skip_ci: bool | None = None):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO bot_users (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
+            (uid,),
+        )
+        if repo is not None:
+            conn.execute("UPDATE bot_users SET last_repo=? WHERE user_id=?", (repo or "", uid))
+        if branch is not None:
+            conn.execute("UPDATE bot_users SET last_branch=? WHERE user_id=?", (branch or "main", uid))
+        if skip_ci is not None:
+            conn.execute("UPDATE bot_users SET skip_ci=? WHERE user_id=?", (1 if skip_ci else 0, uid))
+        conn.commit()
+
+
+def load_user_prefs(uid: int) -> dict:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT last_repo, last_branch, skip_ci FROM bot_users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+    if not row:
+        return {"repo": None, "branch": "main", "skip_ci": False}
+    return {
+        "repo": (row[0] or None),
+        "branch": (row[1] or "main"),
+        "skip_ci": bool(row[2]),
+    }
+
+
+def strip_zip_wrapper(paths: list[str]) -> bool:
+    """Return True if all non-empty zip paths share a single top-level folder."""
+    roots = set()
+    for path in paths:
+        parts = [pt for pt in path.strip("/").split("/") if pt]
+        if len(parts) < 2:
+            return False
+        roots.add(parts[0])
+    return len(roots) == 1
+
+def set_user_lang(uid: int, lang: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO bot_users (user_id, lang) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
+            (uid, lang),
+        )
+        conn.commit()
+
+
+def get_all_bot_user_ids() -> list[int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        r1 = conn.execute("SELECT user_id FROM bot_users").fetchall()
+        r2 = conn.execute("SELECT user_id FROM users").fetchall()
+    return sorted({int(r[0]) for r in r1 + r2})
+
+
+def count_bot_users() -> int:
+    return len(get_all_bot_user_ids())
+
+
+def set_setting(key: str, value: str | None):
+    with sqlite3.connect(DB_PATH) as conn:
+        if value is None:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+        conn.commit()
+
+
+def get_setting(key: str) -> str | None:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def save_user_token(user_id: int, gh_login: str, token: str):
+    enc = encrypt_token(token)
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, gh_login, enc_token, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(user_id) DO UPDATE SET
+              gh_login=excluded.gh_login,
+              enc_token=excluded.enc_token,
+              updated_at=CURRENT_TIMESTAMP
+            """,
+            (user_id, gh_login, enc),
+        )
+        conn.commit()
+
+
+def get_user_record(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT gh_login, enc_token FROM users WHERE user_id=?", (user_id,)
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return {"login": row[0], "token": decrypt_token(row[1])}
+    except Exception:
+        return None
+
+
+def delete_user_record(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
+        conn.commit()
+
+
+def count_users() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT COUNT(*) FROM users").fetchone()
+    return int(row[0] if row else 0)
+
+
+SESSIONS: dict[int, dict] = {}
+
+
+def get_sess(uid: int) -> dict:
+    if uid not in SESSIONS:
+        prefs = load_user_prefs(uid)
+        SESSIONS[uid] = {
+            "repo": prefs["repo"],
+            "branch": prefs["branch"],
+            "path": "",
+            "skip_ci": prefs["skip_ci"],
+            "awaiting": None,
+            "temp": {},
+            "pending_files": [],
+            "cached_repos": [],
+            "cached_entries": [],
+            "cached_branches": [],
+            "cached_wfs": [],
+        }
+    return SESSIONS[uid]
+
+
+def clean_filename(name: str) -> str:
+    name = name.strip().replace("\\", "/").split("/")[-1]
+    name = re.sub(r"\s*\(\d+\)(?=\.[^.]+$|$)", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+
+
+# ---------------------------------------------------------------------------
+# Signature Font (Bold Serif + Small-Caps) & Smooth Minimal Animation
+# ---------------------------------------------------------------------------
+_BOLD_SERIF_UPPER = {chr(ord("A") + i): ch for i, ch in enumerate("𝐀𝐁𝐂𝐃𝐄𝐅𝐆𝐇𝐈𝐉𝐊𝐋𝐌𝐍𝐎𝐏𝐐𝐑𝐒𝐓𝐔𝐕𝐖𝐗𝐘𝐙")}
+_SMALL_CAPS = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyz",
+    "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ",
+)
+
+
+def ego_font(text: str) -> str:
+    """Apply EGO NETWORKS Bold Serif (caps) + Small-Caps (lower) style."""
+    out = []
+    for ch in text:
+        if ch in _BOLD_SERIF_UPPER:
+            out.append(_BOLD_SERIF_UPPER[ch])
+        else:
+            out.append(ch.translate(_SMALL_CAPS))
+    return "".join(out)
+
+
+
+_BTN_PARAMS = set(inspect.signature(InlineKeyboardButton.__init__).parameters.keys())
+
+
+def btn(
+    text: str,
+    callback_data: str | None = None,
+    url: str | None = None,
+    style: str | None = None,
+    emoji_id: str | None = None,
+) -> InlineKeyboardButton:
+    """Create a Telegram Bot API 9.4 styled button (primary=Blue, success=Green, danger=Red).
+    Works cleanly on any python-telegram-bot v20/21/22+ version; style is 100% FREE (no Premium needed).
+    """
+    kwargs = {"text": text}
+    if callback_data is not None:
+        kwargs["callback_data"] = callback_data
+    if url is not None:
+        kwargs["url"] = url
+    extra = {}
+    if style in ("primary", "success", "danger"):
+        if "style" in _BTN_PARAMS:
+            kwargs["style"] = style
+        else:
+            extra["style"] = style
+    if emoji_id:
+        if "icon_custom_emoji_id" in _BTN_PARAMS:
+            kwargs["icon_custom_emoji_id"] = emoji_id
+        else:
+            extra["icon_custom_emoji_id"] = emoji_id
+    if extra:
+        kwargs["api_kwargs"] = extra
+    return InlineKeyboardButton(**kwargs)
+
+def fmt_uptime() -> str:
+    secs = int(max(0, time.time() - BOT_START_TS))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m {s}s"
+
+
+async def animate_progress(msg, label: str, steps: int = 3, delay: float = 0.24):
+    """Smooth minimal luxury loading bar animation."""
+    frames = ["▸ ▫▫▫", "▸ ▸▫▫", "▸ ▸▸▫", "▸ ▸▸▸"]
+    for i in range(1, min(steps + 1, len(frames))):
+        try:
+            await msg.edit_text(
+                f"<b>{ego_font(label)}</b>\n<code>{frames[i]}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            await asyncio.sleep(delay)
+        except Exception:
+            break
+
+def esc(text) -> str:
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def gh_headers(token: str) -> dict:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "EGO-GitBot/6.0",
+    }
+
+
+async def gh_req(
+    token: str,
+    method: str,
+    path: str,
+    json_body: dict = None,
+    params: dict = None,
+    raw: bool = False,
+):
+    url = f"{GH_API}{path}"
+    timeout = aiohttp.ClientTimeout(total=50)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.request(
+            method, url, headers=gh_headers(token), json=json_body, params=params, allow_redirects=True
+        ) as resp:
+            if raw:
+                return resp.status, await resp.read()
+            if resp.status == 204:
+                return resp.status, {}
+            try:
+                data = await resp.json()
+            except Exception:
+                data = {"message": (await resp.text())[:260]}
+            return resp.status, data
+
+
+async def gh_req_headers(token: str, method: str, path: str, params: dict = None):
+    url = f"{GH_API}{path}"
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.request(method, url, headers=gh_headers(token), params=params, allow_redirects=True) as resp:
+            try:
+                data = await resp.json()
+            except Exception:
+                data = {"message": (await resp.text())[:260]}
+            return resp.status, data, dict(resp.headers)
+
+
+def commit_msg(sess: dict, msg: str) -> str:
+    return f"{msg} [skip ci]" if sess.get("skip_ci") and "[skip ci]" not in msg else msg
+
+
+# ---------------------------------------------------------------------------
+# Clean Minimal UI Builders
+# ---------------------------------------------------------------------------
+def lang_picker_text() -> str:
+    return (
+        "Choose your language\n"
+        "अपनी भाषा चुनें\n"
+        "Apni language choose karo\n"
+        "Выберите язык"
+    )
+
+
+def lang_picker_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("English", callback_data="setlang:en"),
+            InlineKeyboardButton("हिन्दी", callback_data="setlang:hi"),
+        ],
+        [
+            InlineKeyboardButton("Hinglish", callback_data="setlang:hinglish"),
+            InlineKeyboardButton("Русский", callback_data="setlang:ru"),
+        ],
+    ])
+
+
+def home_text(uid: int, user_rec: dict | None, sess: dict) -> str:
+    lang = get_user_lang(uid) or "en"
+    if not user_rec:
+        return (
+            f"<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ  •  {ego_font('Ai Edition')}</b>\n\n"
+            f"<blockquote>{tr(lang, 'welcome_guest')}</blockquote>\n\n"
+            "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs</b>"
+        )
+    repo_line = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None</i>"
+    skip_lbl = "ON" if sess.get("skip_ci") else "OFF"
+    ai_lbl = esc(ai_status_label(uid))
+    return (
+        f"<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ  •  {ego_font('Control Panel')}</b>\n\n"
+        f"<blockquote>"
+        f"{ego_font('Account')}: <code>@{esc(user_rec['login'])}</code>\n"
+        f"{ego_font('Repository')}: {repo_line}\n"
+        f"{ego_font('Branch')}: <code>{esc(sess['branch'])}</code>  •  skip-ci: <code>{skip_lbl}</code>\n"
+        f"{ego_font('Ai Engine')}: <code>{ai_lbl}</code>"
+        f"</blockquote>\n\n"
+        "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs</b>"
+    )
+
+
+def home_kb(uid: int, user_rec: dict | None, sess: dict) -> InlineKeyboardMarkup:
+    lang = get_user_lang(uid) or "en"
+    if not user_rec:
+        rows = [
+            [btn(f"◈ {ego_font(tr(lang, 'connect_btn'))}", callback_data="login", style="primary")],
+            [
+                btn(ego_font(tr(lang, "help_btn")), callback_data="token_help"),
+                btn(ego_font(tr(lang, "lang_btn")), callback_data="lang_menu"),
+            ],
+            [
+                btn(ego_font(tr(lang, "owner_btn")), url=OWNER_URL),
+                btn(ego_font(tr(lang, "support_btn")), url=SUPPORT_URL),
+                btn(ego_font(tr(lang, "updates_btn")), url=UPDATES_URL),
+            ],
+        ]
+    else:
+        rows = [
+            [btn(f"◈ {ego_font('Repositories')}", callback_data="repos:0", style="primary")],
+            [btn(f"＋ {ego_font('New Repository')}", callback_data="new_repo", style="success")],
+        ]
+        if sess.get("repo"):
+            rows.append([btn(f"▸ {ego_font('Active Dashboard')}", callback_data="repo_dash", style="primary")])
+        rows.extend([
+            [
+                btn(ego_font("Profile"), callback_data="gh_profile", style="primary"),
+                btn(ego_font("Inbox"), callback_data="gh_inbox", style="primary"),
+            ],
+            [
+                btn(ego_font("Starred"), callback_data="gh_starred"),
+                btn(ego_font("Followers"), callback_data="gh_followers"),
+            ],
+            [
+                btn(ego_font("Search"), callback_data="search_hub", style="primary"),
+                btn(ego_font("Gists"), callback_data="gh_gists"),
+            ],
+            [
+                btn(ego_font("Organizations"), callback_data="gh_orgs"),
+                btn(ego_font("Account"), callback_data="account_menu"),
+            ],
+            [btn(f"✦ {ego_font('Ai Agent & Studio')}", callback_data="ai_studio", style="primary")],
+            [
+                btn(ego_font("Help"), callback_data="token_help"),
+                btn(ego_font("Language"), callback_data="lang_menu"),
+            ],
+            [
+                btn(ego_font("Owner"), url=OWNER_URL),
+                btn(ego_font("Support"), url=SUPPORT_URL),
+                btn(ego_font("Updates"), url=UPDATES_URL),
+            ],
+        ])
+    if is_owner_id(uid):
+        rows.append([btn(f"⚡ {ego_font('Owner Suite')}", callback_data="owner_panel", style="danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+def owner_panel_text() -> str:
+    has_pic = "SET" if get_setting("start_media_id") else "OFF"
+    maint = "ON" if is_maintenance() else "OFF"
+    try:
+        db_kb = round(os.path.getsize(DB_PATH) / 1024, 1)
+    except Exception:
+        db_kb = 0.0
+    srv_ai = (
+        "Gemini + Groq"
+        if (GEMINI_API_KEY and GROQ_API_KEY)
+        else ("Gemini" if GEMINI_API_KEY else ("Groq" if GROQ_API_KEY else "None"))
+    )
+    return (
+        f"<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ  •  {ego_font('Owner Suite')}</b>\n"
+        f"<i>{ego_font('Private Admin Control — Locked to Owner ID')}</i>\n\n"
+        f"<blockquote>"
+        f"{ego_font('Total Users')}: <code>{count_bot_users()}</code>  •  {ego_font('Banned')}: <code>{count_banned()}</code>\n"
+        f"{ego_font('GitHub Linked')}: <code>{count_users()}</code>  •  {ego_font('Ai Keys')}: <code>{count_ai_users()}</code>\n"
+        f"{ego_font('Server Ai')}: <code>{srv_ai}</code>\n"
+        f"{ego_font('Start Banner')}: <code>{has_pic}</code>  •  {ego_font('Maint')}: <code>{maint}</code>\n"
+        f"{ego_font('Db Size')}: <code>{db_kb} KB</code>  •  {ego_font('Uptime')}: <code>{fmt_uptime()}</code>"
+        f"</blockquote>\n\n"
+        f"<b>{ego_font('Commands')}:</b> <code>/owner</code>  <code>/broadcast</code>  <code>/users</code>  <code>/ban</code>  <code>/unban</code>  <code>/maint</code>  <code>/backup</code>"
+    )
+
+
+def owner_panel_kb() -> InlineKeyboardMarkup:
+    maint_lbl = f"{ego_font('Maint')}: ON" if is_maintenance() else f"{ego_font('Maint')}: OFF"
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(ego_font("Start Media"), callback_data="owner_set_media"),
+            InlineKeyboardButton(ego_font("Clear Media"), callback_data="owner_clear_media"),
+        ],
+        [
+            InlineKeyboardButton(ego_font("Broadcast All"), callback_data="owner_broadcast"),
+            InlineKeyboardButton(maint_lbl, callback_data="owner_toggle_maint"),
+        ],
+        [
+            InlineKeyboardButton(ego_font("Users List"), callback_data="owner_users"),
+            InlineKeyboardButton(ego_font("Ban / Unban"), callback_data="owner_ban_menu"),
+        ],
+        [
+            InlineKeyboardButton(ego_font("Export Backup"), callback_data="owner_backup"),
+            InlineKeyboardButton(ego_font("All Commands"), callback_data="owner_cmds"),
+        ],
+        [
+            InlineKeyboardButton(ego_font("Refresh"), callback_data="owner_panel"),
+            InlineKeyboardButton(ego_font("Home"), callback_data="home"),
+        ],
+    ])
+
+
+async def _send_or_edit(msg_target, text: str, kb: InlineKeyboardMarkup | None, edit: bool = True):
+    if edit:
+        try:
+            if (
+                getattr(msg_target, "photo", None)
+                or getattr(msg_target, "video", None)
+                or getattr(msg_target, "animation", None)
+            ):
+                return await msg_target.edit_caption(caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            return await msg_target.edit_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+            )
+        except Exception:
+            pass
+    return await msg_target.reply_text(
+        text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True
+    )
+
+
+async def send_home_screen(msg, uid: int, edit: bool = False):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    text = home_text(uid, rec, sess)
+    kb = home_kb(uid, rec, sess)
+    if not edit:
+        media_id = get_setting("start_media_id")
+        media_type = get_setting("start_media_type") or "photo"
+        if media_id:
+            try:
+                if media_type == "video":
+                    return await msg.reply_video(video=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                if media_type == "animation":
+                    return await msg.reply_animation(animation=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+                return await msg.reply_photo(photo=media_id, caption=text, parse_mode=ParseMode.HTML, reply_markup=kb)
+            except Exception:
+                pass
+    return await _send_or_edit(msg, text, kb, edit=edit)
+
+
+async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await send_home_screen(msg_target, uid, edit=edit)
+    if not sess.get("repo"):
+        return await show_repos(msg_target, uid, 0, edit=edit)
+
+    st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+    if st != 200 or not isinstance(r, dict):
+        return await _send_or_edit(
+            msg_target,
+            f"Could not load repo (HTTP {st}): {esc(r.get('message', ''))}",
+            home_kb(uid, rec, sess),
+            edit,
+        )
+
+    vis = "Private" if r.get("private") else "Public"
+    desc = esc(r.get("description") or "— no description —")
+    stars = r.get("stargazers_count", 0)
+    forks = r.get("forks_count", 0)
+    issues = r.get("open_issues_count", 0)
+    updated = str(r.get("updated_at", "")).replace("T", " ")[:16]
+    html_url = r.get("html_url", f"https://github.com/{sess['repo']}")
+
+    text = (
+        f"<b>{esc(r.get('full_name', sess['repo']))}</b>\n"
+        f"{desc}\n\n"
+        f"{vis}  •  ★ {stars}  •  Forks {forks}  •  Issues {issues}\n"
+        f"Branch: <code>{esc(sess['branch'])}</code>\n"
+        f"Updated: <code>{updated}</code>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            btn(ego_font("Files"), callback_data="browse:", style="primary"),
+            btn(ego_font("Upload"), callback_data="upload_mode", style="success"),
+        ],
+        [
+            btn(ego_font("New file"), callback_data="new_file"),
+            btn(ego_font("Branches"), callback_data="branches"),
+            btn(ego_font("Commits"), callback_data="commits"),
+        ],
+        [
+            btn(ego_font("Issues"), callback_data="issues", style="primary"),
+            btn(ego_font("Pull reqs"), callback_data="prs", style="success"),
+            btn(ego_font("Actions"), callback_data="actions", style="primary"),
+        ],
+        [
+            btn(ego_font("Releases"), callback_data="releases", style="success"),
+            btn(ego_font("Collabs"), callback_data="collabs"),
+            btn(ego_font("Readme"), callback_data="readme"),
+        ],
+        [
+            btn(ego_font("Star"), callback_data="star_repo"),
+            btn(ego_font("Fork"), callback_data="fork_repo"),
+            btn(ego_font("Zip"), callback_data="dl_zip"),
+        ],
+        [
+            btn(f"✦ {ego_font('Ai Studio')}", callback_data="ai_studio", style="primary"),
+            btn(ego_font("Settings"), callback_data="settings"),
+        ],
+        [
+            btn(ego_font("Open on GitHub"), url=html_url),
+        ],
+        [
+            btn(ego_font("Repositories"), callback_data="repos:0", style="primary"),
+            btn(ego_font("Home"), callback_data="home"),
+        ],
+    ])
+    await _send_or_edit(msg_target, text, kb, edit)
+
+
+async def show_repos(msg_target, uid: int, page: int = 0, edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await send_home_screen(msg_target, uid, edit=edit)
+    st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+    if st != 200 or not isinstance(data, list):
+        return await _send_or_edit(
+            msg_target,
+            f"Failed to load repos (HTTP {st}): {esc(data.get('message', ''))}",
+            home_kb(uid, rec, sess),
+            edit,
+        )
+    sess["cached_repos"] = data
+    per_page = 8
+    start = page * per_page
+    chunk = data[start:start + per_page]
+    kb = []
+    for idx, r in enumerate(chunk, start=start):
+        tag = "🔒" if r.get("private") else "🌐"
+        kb.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"selrepo:{idx}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("‹ Prev", callback_data=f"repos:{page-1}"))
+    if start + per_page < len(data):
+        nav.append(InlineKeyboardButton("Next ›", callback_data=f"repos:{page+1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([
+        InlineKeyboardButton("Search", callback_data="repo_search"),
+        InlineKeyboardButton("New Repo", callback_data="new_repo"),
+        InlineKeyboardButton("Home", callback_data="home"),
+    ])
+    await _send_or_edit(
+        msg_target,
+        f"<b>Repositories</b> ({len(data)}) — Page {page+1}",
+        InlineKeyboardMarkup(kb),
+        edit,
+    )
+
+
+async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    folder_path = folder_path.strip("/")
+    sess["path"] = folder_path
+    enc_path = "/".join(quote(p, safe="") for p in folder_path.split("/") if p)
+    ep = f"/repos/{sess['repo']}/contents/{enc_path}" if enc_path else f"/repos/{sess['repo']}/contents"
+    st, data = await gh_req(rec["token"], "GET", ep, params={"ref": sess["branch"]})
+
+    if st == 404:
+        sess["cached_entries"] = []
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Upload", callback_data="upload_mode"), InlineKeyboardButton("New file", callback_data="new_file")],
+            [InlineKeyboardButton("Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(
+            msg_target,
+            f"<code>{esc(sess['repo'])}</code> → <code>/{esc(folder_path)}</code>\n\n<i>Empty folder.</i>",
+            kb, edit,
+        )
+    if st != 200 or not isinstance(data, list):
+        return await _send_or_edit(
+            msg_target,
+            f"Could not browse (HTTP {st}): {esc(data.get('message', ''))}",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]),
+            edit,
+        )
+
+    entries = sorted(data, key=lambda e: (0 if e.get("type") == "dir" else 1, e.get("name", "").lower()))
+    sess["cached_entries"] = entries
+    kb = []
+    for idx, e in enumerate(entries[:24]):
+        prefix = "📁 " if e.get("type") == "dir" else "📄 "
+        kb.append([InlineKeyboardButton(f"{prefix}{e['name']}", callback_data=f"entry:{idx}")])
+    nav = []
+    if folder_path:
+        parent = "/".join(folder_path.split("/")[:-1])
+        nav.append(InlineKeyboardButton("↑ Up", callback_data=f"bparent:{parent}"))
+    nav.append(InlineKeyboardButton("Upload", callback_data="upload_mode"))
+    kb.append(nav)
+    kb.append([
+        InlineKeyboardButton("New file", callback_data="new_file"),
+        InlineKeyboardButton("Dashboard", callback_data="repo_dash"),
+    ])
+    await _send_or_edit(
+        msg_target,
+        f"<b>{esc(sess['repo'])}</b> (<code>{esc(sess['branch'])}</code>)\nPath: <code>/{esc(folder_path)}</code>",
+        InlineKeyboardMarkup(kb),
+        edit,
+    )
+
+
+async def show_upload_prompt(msg_target, uid: int, is_new_repo: bool = False, edit: bool = True):
+    sess = get_sess(uid)
+    sess["awaiting"] = "upload_queue"
+    sess["temp"]["create_repo_after"] = is_new_repo
+    n = len(sess["pending_files"])
+    done_label = "Done — create repo" if is_new_repo else f"Done — upload ({n})"
+    rows = []
+    if n > 0 or is_new_repo:
+        rows.append([InlineKeyboardButton(done_label, callback_data="upload_done")])
+    rows.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+    text = (
+        f"<b>Upload Queue</b> — <code>+{n} pending</code>\n\n"
+        "Send one or more files, or a <b>.zip</b> archive.\n"
+        "Caption = optional folder path (e.g. <code>api</code>).\n"
+        "Phone duplicates like <code>index (1).html</code> are cleaned automatically.\n"
+        "All pending files commit in <b>1 atomic commit</b>."
+    )
+    await _send_or_edit(msg_target, text, InlineKeyboardMarkup(rows), edit)
+
+
+# ---------------------------------------------------------------------------
+# Git Tree Bulk Atomic Commit
+# ---------------------------------------------------------------------------
+async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str) -> tuple[bool, str]:
+    st_ref, ref_data = await gh_req(token, "GET", f"/repos/{repo}/git/ref/heads/{branch}")
+    if st_ref != 200:
+        return False, f"Branch ref failed (HTTP {st_ref})"
+    head_sha = ref_data["object"]["sha"]
+    st_c0, c0 = await gh_req(token, "GET", f"/repos/{repo}/git/commits/{head_sha}")
+    if st_c0 != 200:
+        return False, f"Head commit read failed (HTTP {st_c0})"
+    base_tree = c0["tree"]["sha"]
+
+    tree_items = []
+    for item in files:
+        st_b, b_data = await gh_req(
+            token, "POST", f"/repos/{repo}/git/blobs",
+            json_body={"content": base64.b64encode(item["bytes"]).decode("ascii"), "encoding": "base64"},
+        )
+        if st_b not in (200, 201):
+            return False, f"Blob failed for {item['path']} (HTTP {st_b}): {b_data.get('message', '')}"
+        tree_items.append({"path": item["path"], "mode": "100644", "type": "blob", "sha": b_data["sha"]})
+
+    st_t, t_data = await gh_req(token, "POST", f"/repos/{repo}/git/trees", json_body={"base_tree": base_tree, "tree": tree_items})
+    if st_t not in (200, 201):
+        return False, f"Tree failed (HTTP {st_t}): {t_data.get('message', '')}"
+
+    st_cm, cm_data = await gh_req(
+        token, "POST", f"/repos/{repo}/git/commits",
+        json_body={"message": message, "tree": t_data["sha"], "parents": [head_sha]},
+    )
+    if st_cm not in (200, 201):
+        return False, f"Commit failed (HTTP {st_cm}): {cm_data.get('message', '')}"
+
+    st_u, u_data = await gh_req(
+        token, "PATCH", f"/repos/{repo}/git/refs/heads/{branch}",
+        json_body={"sha": cm_data["sha"]},
+    )
+    if st_u != 200:
+        return False, f"Ref update failed (HTTP {st_u}): {u_data.get('message', '')}"
+    return True, f"Pushed {len(files)} file(s) in 1 commit ({cm_data['sha'][:7]})"
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    if is_banned(uid):
+        return await update.effective_message.reply_text(f"<b>{ego_font('Access Restricted')}</b>", parse_mode=ParseMode.HTML)
+    if is_maintenance() and not is_owner_id(uid):
+        return await update.effective_message.reply_text(maintenance_text(), parse_mode=ParseMode.HTML)
+    get_sess(uid)["awaiting"] = None
+    boot = await update.effective_message.reply_text(f"<b>{ego_font('Ego GitBot')}</b>\n<code>▸ ▫▫▫</code>", parse_mode=ParseMode.HTML)
+    await animate_progress(boot, "Ego GitBot", steps=2, delay=0.22)
+    try:
+        await boot.delete()
+    except Exception:
+        pass
+    if not get_user_lang(uid):
+        return await update.effective_message.reply_text(
+            lang_picker_text(),
+            reply_markup=lang_picker_kb(),
+        )
+    await send_home_screen(update.effective_message, uid, edit=False)
+
+
+
+async def cmd_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    rows = get_recent_users(20)
+    lines = []
+    for u_id, fname, uname, banned, gh in rows:
+        un = f"@{uname}" if uname else (fname or "User")
+        st = "BANNED" if banned else (f"@{gh}" if gh else "no-gh")
+        lines.append(f"• <code>{u_id}</code> {esc(un)} — <code>{esc(st)}</code>")
+    body = "\n".join(lines) if lines else "<i>No users yet.</i>"
+    await update.effective_message.reply_text(
+        f"<b>{ego_font('Recent Users')} ({count_bot_users()})</b>\n\n{body}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Owner Panel"), callback_data="owner_panel")]]),
+    )
+
+
+async def cmd_ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text("Usage: <code>/ban 123456789</code>", parse_mode=ParseMode.HTML)
+    tid = int(context.args[0])
+    set_banned(tid, True)
+    await update.effective_message.reply_text(f"Banned user <code>{tid}</code>.", parse_mode=ParseMode.HTML)
+
+
+async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text("Usage: <code>/unban 123456789</code>", parse_mode=ParseMode.HTML)
+    tid = int(context.args[0])
+    set_banned(tid, False)
+    await update.effective_message.reply_text(f"Unbanned user <code>{tid}</code>.", parse_mode=ParseMode.HTML)
+
+
+async def cmd_maint(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    nxt = "0" if is_maintenance() else "1"
+    set_setting("maintenance_mode", nxt)
+    state = "ON" if nxt == "1" else "OFF"
+    await update.effective_message.reply_text(
+        f"Maintenance mode: <b>{state}</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=owner_panel_kb(),
+    )
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    if not os.path.exists(DB_PATH):
+        return await update.effective_message.reply_text("Database file not found yet.")
+    with open(DB_PATH, "rb") as f:
+        await update.effective_message.reply_document(
+            document=f,
+            filename="ego_gitbot_backup.db",
+            caption=f"<b>{ego_font('Db Backup')}</b>  •  <code>{count_bot_users()} users</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    get_sess(uid)["awaiting"] = "owner_broadcast"
+    await update.effective_message.reply_text(
+        f"<b>{ego_font('Broadcast')} ({count_bot_users()} users)</b>\n\nSend any Text, Photo, GIF, or Video (with caption).",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Cancel"), callback_data="owner_panel")]]),
+    )
+
+async def cmd_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    get_sess(uid)["awaiting"] = None
+    await update.effective_message.reply_text(owner_panel_text(), parse_mode=ParseMode.HTML, reply_markup=owner_panel_kb())
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    lang = get_user_lang(uid) or "en"
+    get_sess(uid)["awaiting"] = "token"
+    await update.effective_message.reply_text(tr(lang, "send_token"), parse_mode=ParseMode.HTML)
+
+
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    delete_user_record(uid)
+    SESSIONS.pop(uid, None)
+    await send_home_screen(update.effective_message, uid, edit=False)
+
+
+async def cmd_repos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    await show_repos(update.effective_message, update.effective_user.id, 0, edit=False)
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    sess["awaiting"] = None
+    sess["pending_files"] = []
+    sess["temp"] = {}
+    await send_home_screen(update.effective_message, uid, edit=False)
+
+
+
+async def render_status(msg_target, uid: int, edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await send_home_screen(msg_target, uid, edit=edit)
+    st, rdata, hdrs = await gh_req_headers(rec["token"], "GET", "/rate_limit")
+    core = rdata.get("resources", {}).get("core", {}) if isinstance(rdata, dict) else {}
+    rem = core.get("remaining", hdrs.get("X-RateLimit-Remaining", "?"))
+    lim = core.get("limit", hdrs.get("X-RateLimit-Limit", "?"))
+    repo_line = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None</i>"
+    skip_lbl = "ON" if sess.get("skip_ci") else "OFF"
+    pending_n = len(sess.get("pending_files") or [])
+    text = (
+        "<b>Account Status — 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+        f"GitHub: <code>@{esc(rec['login'])}</code>\n"
+        f"Active repo: {repo_line}\n"
+        f"Branch: <code>{esc(sess['branch'])}</code>\n"
+        f"skip-ci: <code>{skip_lbl}</code>  •  Pending uploads: <code>{pending_n}</code>\n"
+        f"API rate left: <code>{rem}/{lim}</code>\n\n"
+        "<i>Tip: Send any <code>owner/repo</code> link anytime to jump straight into it.</i>"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("Repositories", callback_data="repos:0"),
+            InlineKeyboardButton("Refresh", callback_data="status_view"),
+        ],
+        [InlineKeyboardButton("Home", callback_data="home")],
+    ])
+    return await _send_or_edit(msg_target, text, kb, edit=edit)
+
+
+async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await send_home_screen(update.effective_message, uid, edit=False)
+    query = " ".join(context.args or []).strip().lower()
+    if query:
+        return await run_repo_search(update.effective_message, uid, query, edit=False)
+    sess["awaiting"] = "repo_search"
+    return await update.effective_message.reply_text(
+        "<b>Search Repositories</b>\n\nType part of a repo name (e.g. <code>dukey</code> or <code>bot</code>).",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="home")]]),
+    )
+
+
+async def run_repo_search(msg_target, uid: int, query: str, edit: bool = True):
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await send_home_screen(msg_target, uid, edit=edit)
+    repos = sess.get("cached_repos") or []
+    if not repos:
+        st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+        if st == 200 and isinstance(data, list):
+            repos = data
+            sess["cached_repos"] = repos
+    matches = [
+        (idx, r) for idx, r in enumerate(repos)
+        if query in r.get("name", "").lower() or query in r.get("full_name", "").lower()
+    ]
+    if not matches:
+        return await _send_or_edit(
+            msg_target,
+            f"No repositories matched <code>{esc(query)}</code>.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Search again", callback_data="repo_search")],
+                [InlineKeyboardButton("All Repositories", callback_data="repos:0")],
+            ]),
+            edit=edit,
+        )
+    kb = []
+    for idx, r in matches[:12]:
+        tag = "🔒" if r.get("private") else "🌐"
+        kb.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"selrepo:{idx}")])
+    kb.append([
+        InlineKeyboardButton("Search again", callback_data="repo_search"),
+        InlineKeyboardButton("Home", callback_data="home"),
+    ])
+    return await _send_or_edit(
+        msg_target,
+        f"<b>Search:</b> <code>{esc(query)}</code> ({len(matches)} found)",
+        InlineKeyboardMarkup(kb),
+        edit=edit,
+    )
+
+
+
+async def cmd_ai(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    question = " ".join(context.args or []).strip()
+    if question:
+        if not has_any_ai_key(uid):
+            return await update.effective_message.reply_text(
+                ai_studio_text(uid, sess) + "\n\n<i>Add a key first to use AI.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=ai_studio_kb(uid, sess),
+            )
+        wait = await update.effective_message.reply_text("Thinking...")
+        ctx = ""
+        rec = get_user_record(uid)
+        if rec and sess.get("repo"):
+            ctx = await fetch_repo_snapshot(rec["token"], sess["repo"], sess["branch"]) + "\n\n"
+        ok, ans = await ai_complete(uid, ctx + f"User question:\n{question}")
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        return await send_ai_output(
+            update.effective_message,
+            "AI Answer" if ok else "AI Notice",
+            ans,
+            ai_studio_kb(uid, sess),
+        )
+    return await update.effective_message.reply_text(
+        ai_studio_text(uid, sess),
+        parse_mode=ParseMode.HTML,
+        reply_markup=ai_studio_kb(uid, sess),
+    )
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    return await render_status(update.effective_message, update.effective_user.id, edit=False)
+
+
+async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    if not rec:
+        return await send_home_screen(update.effective_message, uid, edit=False)
+    sess = get_sess(uid)
+    if not sess.get("repo"):
+        return await show_repos(update.effective_message, uid, 0, edit=False)
+    return await show_upload_prompt(update.effective_message, uid, edit=False)
+
+
+# ---------------------------------------------------------------------------
+# AI Studio Core (Zero extra dependencies: Gemini + Groq via aiohttp)
+# ---------------------------------------------------------------------------
+def save_user_ai_key(uid: int, provider: str, key: str):
+    enc = encrypt_token(key) if key else ""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO bot_users (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING",
+            (uid,),
+        )
+        conn.execute(
+            "UPDATE bot_users SET ai_provider=?, enc_ai_key=? WHERE user_id=?",
+            (provider, enc, uid),
+        )
+        conn.commit()
+
+
+def get_user_ai_key(uid: int) -> tuple[str, str]:
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT ai_provider, enc_ai_key FROM bot_users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+    if not row or not row[1]:
+        return "", ""
+    try:
+        return (row[0] or ""), decrypt_token(row[1])
+    except Exception:
+        return "", ""
+
+
+def has_any_ai_key(uid: int) -> bool:
+    _, uk = get_user_ai_key(uid)
+    return bool(uk or GEMINI_API_KEY or GROQ_API_KEY)
+
+
+def ai_status_label(uid: int) -> str:
+    up, uk = get_user_ai_key(uid)
+    if uk:
+        return f"Your {up.title() or 'AI'} key"
+    if GEMINI_API_KEY:
+        return "Gemini (server)"
+    if GROQ_API_KEY:
+        return "Groq (server)"
+    return "Not configured"
+
+
+async def _call_gemini(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={api_key}"
+    payload = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1800},
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, json=payload) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status != 200:
+                msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
+                return False, f"Gemini error: {msg}"
+            cands = data.get("candidates") or []
+            if not cands:
+                return False, "Gemini returned no response."
+            parts = (cands[0].get("content") or {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            return (True, text) if text else (False, "Gemini returned empty text.")
+
+
+async def _call_groq(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.4,
+        "max_tokens": 1800,
+    }
+    timeout = aiohttp.ClientTimeout(total=45)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, headers=headers, json=payload) as resp:
+            data = await resp.json(content_type=None)
+            if resp.status != 200:
+                msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
+                return False, f"Groq error: {msg}"
+            choices = data.get("choices") or []
+            if not choices:
+                return False, "Groq returned no response."
+            text = ((choices[0].get("message") or {}).get("content") or "").strip()
+            return (True, text) if text else (False, "Groq returned empty text.")
+
+
+async def ai_complete(uid: int, prompt: str, system: str = "") -> tuple[bool, str]:
+    sys_msg = system or (
+        "You are EGO GitBot AI, a concise senior software engineer inside Telegram. "
+        "Be sharp, accurate, practical, and skip fluff."
+    )
+    providers: list[tuple[str, str]] = []
+    up, uk = get_user_ai_key(uid)
+    if uk and up:
+        providers.append((up, uk))
+    if GEMINI_API_KEY:
+        providers.append(("gemini", GEMINI_API_KEY))
+    if GROQ_API_KEY:
+        providers.append(("groq", GROQ_API_KEY))
+    if not providers:
+        return (
+            False,
+            "No AI key configured yet. Tap AI Key to add your free Gemini (AIza...) or Groq (gsk_...) key.",
+        )
+    last_err = "AI request failed."
+    seen = set()
+    for prov, key in providers:
+        sig = (prov, key[:8])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        try:
+            ok, out = await (_call_gemini(key, prompt, sys_msg) if prov == "gemini" else _call_groq(key, prompt, sys_msg))
+            if ok:
+                return True, out
+            last_err = out
+        except Exception as exc:
+            last_err = f"{prov.title()} error: {exc}"
+    return False, last_err
+
+
+async def fetch_repo_snapshot(token: str, repo: str, branch: str) -> str:
+    st, rinfo = await gh_req(token, "GET", f"/repos/{repo}")
+    desc = rinfo.get("description") if st == 200 and isinstance(rinfo, dict) else ""
+    lang = rinfo.get("language") if st == 200 and isinstance(rinfo, dict) else ""
+    st_t, tree = await gh_req(token, "GET", f"/repos/{repo}/git/trees/{branch}", params={"recursive": 1})
+    paths = []
+    if st_t == 200 and isinstance(tree, dict):
+        paths = [t["path"] for t in (tree.get("tree") or []) if t.get("type") == "blob"][:120]
+    snippets = []
+    for candidate in ("package.json", "requirements.txt", "Dockerfile", "Procfile", "vercel.json", "README.md"):
+        if candidate in paths:
+            sc, fd = await gh_req(token, "GET", f"/repos/{repo}/contents/{candidate}", params={"ref": branch})
+            if sc == 200 and isinstance(fd, dict) and fd.get("content"):
+                try:
+                    raw = base64.b64decode(fd["content"]).decode("utf-8", errors="replace")[:900]
+                    snippets.append(f"--- {candidate} ---\n{raw}")
+                except Exception:
+                    pass
+    return (
+        f"Repository: {repo} (branch: {branch})\n"
+        f"Language: {lang or 'unknown'}\n"
+        f"Description: {desc or 'none'}\n"
+        f"Files ({len(paths)} shown):\n" + "\n".join(paths[:80])
+        + ("\n\nKey file snippets:\n" + "\n\n".join(snippets) if snippets else "")
+    )
+
+
+def ai_studio_text(uid: int, sess: dict) -> str:
+    repo_lbl = f"<code>{esc(sess['repo'])}</code>" if sess.get("repo") else "<i>None selected</i>"
+    return (
+        "<b>AI Studio — 𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+        f"Engine: <code>{esc(ai_status_label(uid))}</code>\n"
+        f"Active repo: {repo_lbl}\n\n"
+        "Generate a README, audit your repo for bugs/secrets, ask coding questions, or auto-write commit messages."
+    )
+
+
+def ai_studio_kb(uid: int, sess: dict) -> InlineKeyboardMarkup:
+    rows = []
+    if sess.get("repo"):
+        rows.append([
+            InlineKeyboardButton("Auto README", callback_data="ai_readme"),
+            InlineKeyboardButton("Repo Audit", callback_data="ai_audit"),
+        ])
+    rows.append([
+        InlineKeyboardButton("Ask AI", callback_data="ai_ask"),
+        InlineKeyboardButton("AI Key", callback_data="ai_key_menu"),
+    ])
+    rows.append([
+        InlineKeyboardButton("Back to Repo" if sess.get("repo") else "Repositories", callback_data="repo_dash" if sess.get("repo") else "repos:0"),
+        InlineKeyboardButton("Home", callback_data="home"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def send_ai_output(msg_target, title: str, body: str, kb: InlineKeyboardMarkup | None = None):
+    limit = 3500
+    if len(body) <= limit:
+        text = f"<b>{esc(title)}</b>\n\n{esc(body)}"
+        return await msg_target.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+    chunks = [body[i:i + limit] for i in range(0, len(body), limit)]
+    for idx, ch in enumerate(chunks[:3]):
+        hdr = f"<b>{esc(title)} ({idx+1}/{min(len(chunks),3)})</b>\n\n" if idx == 0 else ""
+        markup = kb if idx == min(len(chunks), 3) - 1 else None
+        await msg_target.reply_text(hdr + esc(ch), parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+
+# ---------------------------------------------------------------------------
+# Callback Router
+# ---------------------------------------------------------------------------
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    q = update.callback_query
+    await q.answer()
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    lang = get_user_lang(uid) or "en"
+    data = q.data or ""
+
+    if data == "lang_menu":
+        return await _send_or_edit(q.message, lang_picker_text(), lang_picker_kb())
+
+    if data.startswith("setlang:"):
+        chosen = data.split(":", 1)[1]
+        if chosen in LANGS:
+            set_user_lang(uid, chosen)
+        try:
+            await q.message.delete()
+        except Exception:
+            pass
+        return await send_home_screen(q.message, uid, edit=False)
+
+    if data == "account_menu":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        skip_lbl = f"skip-ci: {'ON' if sess.get('skip_ci') else 'OFF'}"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Account')}</b>\n\n<blockquote>"
+            f"GitHub: <code>@{esc(rec['login'])}</code>\n"
+            f"AI Engine: <code>{esc(ai_status_label(uid))}</code>"
+            f"</blockquote>",
+            InlineKeyboardMarkup([
+                [btn(ego_font("Change Token"), callback_data="login", style="primary"), btn(ego_font("Log Out"), callback_data="logout", style="danger")],
+                [btn(ego_font("Token Info"), callback_data="status_view"), btn(skip_lbl, callback_data="toggle_skip_ci")],
+                [btn(ego_font("Home"), callback_data="home")],
+            ]),
+        )
+
+    if data == "gh_profile":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        st, u = await gh_req(rec["token"], "GET", "/user")
+        if st != 200 or not isinstance(u, dict):
+            return await _send_or_edit(q.message, f"Could not load profile (HTTP {st}).", home_kb(uid, rec, sess))
+        name = esc(u.get("name") or u.get("login"))
+        login = esc(u.get("login"))
+        bio = esc(u.get("bio") or "—")
+        loc = esc(u.get("location") or "—")
+        joined = str(u.get("created_at") or "")[:10]
+        profile_url = u.get("html_url") or f"https://github.com/{login}"
+        text = (
+            f"<b>{name}</b> (<code>{login}</code>)\n\n"
+            f"<blockquote>{bio}\n"
+            f"Location: <code>{loc}</code>\n"
+            f"Followers: <code>{u.get('followers', 0)}</code>  •  Following: <code>{u.get('following', 0)}</code>\n"
+            f"Repos: <code>{u.get('public_repos', 0)}</code>  •  Gists: <code>{u.get('public_gists', 0)}</code>\n"
+            f"Joined: <code>{joined}</code></blockquote>"
+        )
+        return await _send_or_edit(
+            q.message,
+            text,
+            InlineKeyboardMarkup([
+                [btn(ego_font("Edit Bio"), callback_data="gh_edit_bio", style="primary"), btn(ego_font("Open on GitHub"), url=profile_url)],
+                [btn(ego_font("Followers"), callback_data="gh_followers"), btn(ego_font("Following"), callback_data="gh_following")],
+                [btn(ego_font("Starred"), callback_data="gh_starred"), btn(ego_font("Gists"), callback_data="gh_gists")],
+                [btn(ego_font("Home"), callback_data="home")],
+            ]),
+        )
+
+    if data == "gh_edit_bio":
+        sess["awaiting"] = "edit_gh_bio"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Edit GitHub Bio')}</b>\n\nSend your new GitHub bio text:",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="gh_profile", style="danger")]]),
+        )
+
+    if data == "gh_starred":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        st, items = await gh_req(rec["token"], "GET", "/user/starred", params={"per_page": 15})
+        if st != 200 or not isinstance(items, list):
+            return await _send_or_edit(q.message, f"Failed to load starred repos (HTTP {st}).", home_kb(uid, rec, sess))
+        sess["cached_repos"] = items
+        rows = [[btn(f"★ {r['full_name']}", callback_data=f"selrepo:{i}")] for i, r in enumerate(items[:10])]
+        rows.append([btn(ego_font("Home"), callback_data="home")])
+        body = f"<b>{ego_font('Starred Repositories')}</b> ({len(items)})" if items else f"<b>{ego_font('Starred Repositories')}</b>\n\n<i>Nothing starred yet.</i>"
+        return await _send_or_edit(q.message, body, InlineKeyboardMarkup(rows))
+
+    if data in ("gh_followers", "gh_following"):
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        ep = "/user/followers" if data == "gh_followers" else "/user/following"
+        title = "Your Followers" if data == "gh_followers" else "Following"
+        other_cb = "gh_following" if data == "gh_followers" else "gh_followers"
+        other_lbl = "Following" if data == "gh_followers" else "Followers"
+        st, items = await gh_req(rec["token"], "GET", ep, params={"per_page": 20})
+        if st != 200 or not isinstance(items, list):
+            return await _send_or_edit(q.message, f"Could not load list (HTTP {st}).", home_kb(uid, rec, sess))
+        lines = [f"• <a href=\"{u['html_url']}\">@{esc(u['login'])}</a>" for u in items[:20]]
+        body = "\n".join(lines) if lines else "<i>Nothing here yet.</i>"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font(title)}</b> ({len(items)})\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup([
+                [btn(ego_font(other_lbl), callback_data=other_cb, style="primary"), btn(ego_font("Profile"), callback_data="gh_profile")],
+                [btn(ego_font("Home"), callback_data="home")],
+            ]),
+        )
+
+    if data == "gh_gists":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        st, items = await gh_req(rec["token"], "GET", "/gists", params={"per_page": 15})
+        if st != 200 or not isinstance(items, list):
+            return await _send_or_edit(q.message, f"Could not load gists (HTTP {st}).", home_kb(uid, rec, sess))
+        lines = []
+        for g in items[:12]:
+            fname = next(iter((g.get("files") or {}).keys()), "gist")
+            vis = "Private" if not g.get("public") else "Public"
+            lines.append(f"• <a href=\"{g['html_url']}\">{esc(fname)}</a> ({vis})")
+        body = "\n".join(lines) if lines else "<i>No gists yet.</i>"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Your Gists')}</b> ({len(items)})\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup([[btn(ego_font("Home"), callback_data="home")]]),
+        )
+
+    if data == "gh_orgs":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        st, items = await gh_req(rec["token"], "GET", "/user/orgs", params={"per_page": 20})
+        if st != 200 or not isinstance(items, list):
+            return await _send_or_edit(q.message, f"Could not load organizations (HTTP {st}).", home_kb(uid, rec, sess))
+        lines = [f"• <code>{esc(o['login'])}</code>" for o in items[:20]]
+        body = "\n".join(lines) if lines else "<i>No organizations joined.</i>"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Organizations')}</b> ({len(items)})\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup([[btn(ego_font("Home"), callback_data="home")]]),
+        )
+
+    if data == "gh_inbox":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        st, items = await gh_req(rec["token"], "GET", "/notifications", params={"per_page": 12})
+        if st != 200 or not isinstance(items, list):
+            return await _send_or_edit(
+                q.message,
+                f"<b>{ego_font('Inbox')}</b>\n\n<i>Enable <code>notifications</code> scope on your token to view GitHub inbox.</i>",
+                InlineKeyboardMarkup([[btn(ego_font("Home"), callback_data="home")]]),
+            )
+        lines = []
+        for n in items[:12]:
+            rname = (n.get("repository") or {}).get("full_name", "")
+            subj = (n.get("subject") or {}).get("title", "")
+            lines.append(f"• <b>{esc(rname)}</b>: {esc(subj[:65])}")
+        body = "\n".join(lines) if lines else "<i>Inbox is clean — no unread notifications.</i>"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('GitHub Inbox')}</b> ({len(items)})\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup([[btn(ego_font("Refresh"), callback_data="gh_inbox", style="primary"), btn(ego_font("Home"), callback_data="home")]]),
+        )
+
+    if data == "search_hub":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Search GitHub')}</b>\n\nChoose what you want to search:",
+            InlineKeyboardMarkup([
+                [btn(ego_font("My Repos"), callback_data="repo_search", style="primary")],
+                [btn(ego_font("Global Repos"), callback_data="global_repo_search"), btn(ego_font("GitHub Users"), callback_data="global_user_search")],
+                [btn(ego_font("Home"), callback_data="home")],
+            ]),
+        )
+
+    if data == "global_repo_search":
+        sess["awaiting"] = "global_repo_search"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Search All GitHub Repos')}</b>\n\nType keywords (e.g. <code>telegram music bot</code>):",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="search_hub", style="danger")]]),
+        )
+
+    if data == "global_user_search":
+        sess["awaiting"] = "global_user_search"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Search GitHub Users')}</b>\n\nType a username:",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="search_hub", style="danger")]]),
+        )
+
+    if data == "ai_studio":
+        sess["awaiting"] = None
+        return await _send_or_edit(q.message, ai_studio_text(uid, sess), ai_studio_kb(uid, sess))
+
+    if data == "ai_key_menu":
+        up, uk = get_user_ai_key(uid)
+        state = f"Saved: <code>{esc(up.title())}</code>" if uk else f"Current: <code>{esc(ai_status_label(uid))}</code>"
+        rows = [
+            [InlineKeyboardButton("Set Gemini / Groq Key", callback_data="ai_set_key")],
+        ]
+        if uk:
+            rows.append([InlineKeyboardButton("Remove My Key", callback_data="ai_clear_key")])
+        rows.append([InlineKeyboardButton("Back to AI Studio", callback_data="ai_studio")])
+        return await _send_or_edit(
+            q.message,
+            f"<b>AI Key Settings</b>\n\n{state}\n\n"
+            "Paste a free Gemini key (<code>AIza...</code>) or Groq key (<code>gsk_...</code>). "
+            "Stored encrypted and your message is auto-deleted.",
+            InlineKeyboardMarkup(rows),
+        )
+
+    if data == "ai_set_key":
+        sess["awaiting"] = "ai_key"
+        return await _send_or_edit(
+            q.message,
+            "<b>Send your AI API Key</b>\n\nSupported: Gemini (<code>AIza...</code>) or Groq (<code>gsk_...</code>).\n"
+            "Your message will be auto-deleted.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="ai_key_menu")]]),
+        )
+
+    if data == "ai_clear_key":
+        save_user_ai_key(uid, "", "")
+        return await _send_or_edit(
+            q.message,
+            "Removed your saved AI key.\n\n" + ai_studio_text(uid, sess),
+            ai_studio_kb(uid, sess),
+        )
+
+    if data == "ai_ask":
+        if not has_any_ai_key(uid):
+            return await _send_or_edit(
+                q.message,
+                "Add a Gemini or Groq key first to use AI chat.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("AI Key", callback_data="ai_key_menu")]]),
+            )
+        sess["awaiting"] = "ai_ask"
+        return await _send_or_edit(
+            q.message,
+            "<b>Ask AI</b>\n\nType your question, paste code, or send an error log. "
+            + (f"Context: <code>{esc(sess['repo'])}</code>" if sess.get("repo") else ""),
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="ai_studio")]]),
+        )
+
+    if data == "ai_readme":
+        if not rec or not sess.get("repo"):
+            return await _send_or_edit(q.message, "Select a repository first.", home_kb(uid, rec, sess))
+        await _send_or_edit(q.message, "Scanning repository & drafting README.md...", None)
+        snap = await fetch_repo_snapshot(rec["token"], sess["repo"], sess["branch"])
+        ok, out = await ai_complete(
+            uid,
+            f"Write a clean, modern, accurate GitHub README.md in raw Markdown (no surrounding triple backticks) for this repository. "
+            f"Do not invent features that are not supported by the files.\n\n{snap}",
+        )
+        if not ok:
+            return await send_ai_output(q.message, "AI README Error", out, ai_studio_kb(uid, sess))
+        sess["temp"]["ai_readme_md"] = out.strip()
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Commit README.md", callback_data="ai_commit_readme")],
+            [InlineKeyboardButton("Back to AI Studio", callback_data="ai_studio")],
+        ])
+        return await send_ai_output(q.message, "Generated README.md", out[:3400], kb)
+
+    if data == "ai_commit_readme":
+        md = sess["temp"].pop("ai_readme_md", "")
+        if not md or not rec or not sess.get("repo"):
+            return await _send_or_edit(q.message, "No drafted README found. Generate it again.", ai_studio_kb(uid, sess))
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": "README.md", "bytes": md.encode("utf-8")}],
+            commit_msg(sess, "docs: update README.md via EGO GitBot AI"),
+        )
+        await q.message.reply_text(f"<b>{'Done:' if ok else 'Error:'}</b> {esc(info)}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "ai_audit":
+        if not rec or not sess.get("repo"):
+            return await _send_or_edit(q.message, "Select a repository first.", home_kb(uid, rec, sess))
+        await _send_or_edit(q.message, "Auditing repository structure & configs...", None)
+        snap = await fetch_repo_snapshot(rec["token"], sess["repo"], sess["branch"])
+        ok, out = await ai_complete(
+            uid,
+            f"Perform a crisp senior code/repo audit on this repository. Highlight: "
+            f"(1) possible bugs or missing files, (2) security risks (exposed tokens, env hygiene), "
+            f"(3) 3 highest-impact upgrades. Keep it short and actionable.\n\n{snap}",
+        )
+        return await send_ai_output(q.message, f"Repo Audit — {sess['repo']}", out, ai_studio_kb(uid, sess))
+
+    if data.startswith("ai_file:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        await _send_or_edit(q.message, f"Reading <code>{esc(e['name'])}</code> with AI...", None)
+        st, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st != 200 or not fd.get("content"):
+            return await _send_or_edit(q.message, "Could not read file content (maybe binary or too large).", InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data="browse:")]]))
+        content = base64.b64decode(fd["content"]).decode("utf-8", errors="replace")[:9000]
+        ok, out = await ai_complete(
+            uid,
+            f"Explain this file ({e['path']}) briefly: what it does, any bugs/security issues, and 2 quick improvements.\n\n{content}",
+        )
+        return await send_ai_output(
+            q.message,
+            f"AI Explain — {e['name']}",
+            out,
+            InlineKeyboardMarkup([[InlineKeyboardButton("Back to Files", callback_data="browse:")]]),
+        )
+
+    if data == "upload_ai_done":
+        files = list(sess["pending_files"])
+        if not files:
+            return await render_repo_dashboard(q.message, uid, edit=True)
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        file_list = "\n".join(f"- {f['path']} ({len(f['bytes'])} bytes)" for f in files[:30])
+        ai_msg = f"Upload {len(files)} file(s)"
+        if has_any_ai_key(uid):
+            ok_m, gen_m = await ai_complete(
+                uid,
+                f"Write ONLY one concise Conventional Commit message (max 70 chars, no quotes, no markdown) for uploading these files:\n{file_list}",
+            )
+            if ok_m and gen_m:
+                ai_msg = gen_m.splitlines()[0].strip(" `\"'")[:72] or ai_msg
+        await _send_or_edit(q.message, f"Committing <b>{len(files)} file(s)</b>\nMessage: <code>{esc(ai_msg)}</code>", None)
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"], files,
+            commit_msg(sess, ai_msg),
+        )
+        await q.message.reply_text(f"<b>{'Done:' if ok else 'GitHub error:'}</b> {esc(info)}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "owner_toggle_maint":
+        if not is_owner_id(uid):
+            return
+        set_setting("maintenance_mode", "0" if is_maintenance() else "1")
+        return await _send_or_edit(q.message, owner_panel_text(), owner_panel_kb())
+
+    if data == "owner_users":
+        if not is_owner_id(uid):
+            return
+        rows = get_recent_users(20)
+        lines = []
+        for u_id, fname, uname, banned, gh in rows:
+            un = f"@{uname}" if uname else (fname or "User")
+            st = "BANNED" if banned else (f"@{gh}" if gh else "no-gh")
+            lines.append(f"• <code>{u_id}</code> {esc(un)} — <code>{esc(st)}</code>")
+        body = "\n".join(lines) if lines else "<i>No users yet.</i>"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Recent Users')} ({count_bot_users()})</b>\n\n<blockquote>{body}</blockquote>",
+            InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Back to Owner"), callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_ban_menu":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = "owner_ban_toggle"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Ban / Unban User')}</b>\n\nSend a Telegram User ID to toggle ban status, or use:\n<code>/ban ID</code>  •  <code>/unban ID</code>",
+            InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Cancel"), callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_backup":
+        if not is_owner_id(uid):
+            return
+        if not os.path.exists(DB_PATH):
+            return await q.answer("No database file yet.", show_alert=True)
+        with open(DB_PATH, "rb") as f:
+            await q.message.reply_document(
+                document=f,
+                filename="ego_gitbot_backup.db",
+                caption=f"<b>{ego_font('Db Backup')}</b>  •  <code>{count_bot_users()} users</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        return
+
+    if data == "owner_cmds":
+        if not is_owner_id(uid):
+            return
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Owner Commands')}</b>\n\n"
+            "<blockquote>"
+            "<code>/owner</code> — Open private Owner Suite\n"
+            "<code>/broadcast</code> — Send message to all users\n"
+            "<code>/users</code> — List recent bot users\n"
+            "<code>/ban ID</code> — Ban a user by ID\n"
+            "<code>/unban ID</code> — Unban a user by ID\n"
+            "<code>/maint</code> — Toggle maintenance mode\n"
+            "<code>/backup</code> — Download SQLite DB backup"
+            "</blockquote>\n\n"
+            f"<i>{ego_font('Locked strictly to')} OWNER_ID={OWNER_ID}</i>",
+            InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Back to Owner"), callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_panel":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = None
+        return await _send_or_edit(q.message, owner_panel_text(), owner_panel_kb())
+
+    if data == "owner_set_media":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = "owner_media"
+        return await _send_or_edit(
+            q.message,
+            "<b>Send Start Banner</b>\n\nSend any Photo, GIF, or Video. It will be shown on /start for all users.\nSend /cancel to abort.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_clear_media":
+        if not is_owner_id(uid):
+            return
+        set_setting("start_media_id", None)
+        set_setting("start_media_type", None)
+        await q.message.reply_text("Start banner cleared.")
+        return await _send_or_edit(q.message, owner_panel_text(), owner_panel_kb())
+
+    if data == "owner_broadcast":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = "owner_broadcast"
+        return await _send_or_edit(
+            q.message,
+            f"<b>Broadcast ({count_bot_users()} users)</b>\n\nSend any Text, Photo, GIF, or Video (with caption) to broadcast.\nSend /cancel to abort.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="owner_panel")]]),
+        )
+
+    if data == "login":
+        sess["awaiting"] = "token"
+        return await _send_or_edit(
+            q.message,
+            tr(lang, "send_token"),
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Generate Token (1-Tap)", url=TOKEN_CREATE_URL)],
+                [InlineKeyboardButton("Home", callback_data="home")],
+            ]),
+        )
+
+    if data == "token_help":
+        return await _send_or_edit(
+            q.message,
+            "<b>How to get a GitHub Token (10 sec)</b>\n\n"
+            "1. Tap <b>Generate Token (1-Tap)</b> below (<code>repo</code> &amp; <code>workflow</code> pre-selected).\n"
+            "2. Scroll down and tap <b>Generate token</b>.\n"
+            "3. Copy the <code>ghp_...</code> token.\n"
+            "4. Tap <b>Connect GitHub Token</b> and paste it here (message auto-deletes).\n\n"
+            f"<i>Users: {count_bot_users()}  •  Connected: {count_users()}</i>",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Generate Token (1-Tap)", url=TOKEN_CREATE_URL)],
+                [InlineKeyboardButton("Connect GitHub Token", callback_data="login")],
+                [InlineKeyboardButton("Home", callback_data="home")],
+            ]),
+        )
+
+    if data == "status_view":
+        return await render_status(q.message, uid, edit=True)
+
+    if data == "repo_search":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        sess["awaiting"] = "repo_search"
+        return await _send_or_edit(
+            q.message,
+            "<b>Search Repositories</b>\n\nType part of a repo name (e.g. <code>dukey</code> or <code>bot</code>).",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="repos:0")]]),
+        )
+
+    if data.startswith("qpick:"):
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        idx = int(data.split(":", 1)[1])
+        cached = sess.get("cached_repos") or []
+        if 0 <= idx < len(cached):
+            r = cached[idx]
+            sess["repo"] = r["full_name"]
+            sess["branch"] = r.get("default_branch") or "main"
+            sess["path"] = ""
+            save_user_prefs(uid, repo=sess["repo"], branch=sess["branch"])
+            total_p = len(sess.get("pending_files") or [])
+            if total_p:
+                preview = "\n".join(f"• <code>{esc(f['path'])}</code>" for f in sess["pending_files"][:6])
+                if total_p > 6:
+                    preview += f"\n<i>...and {total_p - 6} more</i>"
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(f"Done — upload ({total_p})", callback_data="upload_done")],
+                    [InlineKeyboardButton("Cancel", callback_data="upload_cancel")],
+                ])
+                return await _send_or_edit(
+                    q.message,
+                    f"<b>Target:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n\n"
+                    f"{preview}\n\nSend more files or tap <b>Done</b>.",
+                    kb,
+                )
+            return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "logout":
+        delete_user_record(uid)
+        SESSIONS.pop(uid, None)
+        return await _send_or_edit(q.message, home_text(uid, None, get_sess(uid)), home_kb(uid, None, get_sess(uid)))
+
+    if data == "home":
+        sess["awaiting"] = None
+        return await send_home_screen(q.message, uid, edit=True)
+
+    if not rec:
+        return await send_home_screen(q.message, uid, edit=True)
+
+    if data == "toggle_skip_ci":
+        sess["skip_ci"] = not sess.get("skip_ci", False)
+        save_user_prefs(uid, skip_ci=sess["skip_ci"])
+        return await _send_or_edit(q.message, home_text(uid, rec, sess), home_kb(uid, rec, sess))
+
+    if data.startswith("repos:"):
+        return await show_repos(q.message, uid, int(data.split(":")[1]), edit=True)
+
+    if data.startswith("selrepo:"):
+        idx = int(data.split(":")[1])
+        r = sess["cached_repos"][idx]
+        sess["repo"] = r["full_name"]
+        sess["branch"] = r.get("default_branch", "main")
+        sess["path"] = ""
+        save_user_prefs(uid, repo=sess["repo"], branch=sess["branch"])
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "repo_dash":
+        sess["awaiting"] = None
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "browse:":
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
+
+    if data.startswith("bparent:"):
+        return await show_folder(q.message, uid, data.split(":", 1)[1], edit=True)
+
+    if data == "new_repo":
+        sess["awaiting"] = "new_repo_name"
+        return await _send_or_edit(
+            q.message,
+            "<b>Create Repository</b>\n\nSend repo name (add <code>public</code> for public, default is private).\nExample: <code>my-app</code>",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="home")]]),
+        )
+
+    if data == "upload_mode":
+        sess["pending_files"] = []
+        return await show_upload_prompt(q.message, uid, is_new_repo=False, edit=True)
+
+    if data == "upload_cancel":
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "upload_done":
+        create_after = bool(sess["temp"].get("create_repo_after"))
+        if create_after:
+            rname = sess["temp"].get("new_repo_name")
+            is_priv = bool(sess["temp"].get("new_repo_private", True))
+            st_r, rd = await gh_req(
+                rec["token"], "POST", "/user/repos",
+                json_body={"name": rname, "private": is_priv, "auto_init": True},
+            )
+            if st_r not in (200, 201):
+                return await _send_or_edit(
+                    q.message,
+                    f"Repo creation failed (HTTP {st_r}): {esc(rd.get('message', ''))}",
+                    home_kb(uid, rec, sess),
+                )
+            sess["repo"] = rd["full_name"]
+            sess["branch"] = rd.get("default_branch", "main")
+            sess["path"] = ""
+
+        files = list(sess["pending_files"])
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        if not files:
+            return await render_repo_dashboard(q.message, uid, edit=True)
+
+        await _send_or_edit(q.message, f"Committing <b>{len(files)} file(s)</b> in 1 atomic commit...", None)
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"], files,
+            commit_msg(sess, f"Upload {len(files)} file(s)"),
+        )
+        prefix = "Done:" if ok else "GitHub error:"
+        await q.message.reply_text(f"<b>{prefix}</b> {esc(info)}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data.startswith("entry:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        if e.get("type") == "dir":
+            return await show_folder(q.message, uid, e["path"], edit=True)
+        size_b = int(e.get("size") or 0)
+        size_lbl = f"{size_b} B" if size_b < 1024 else f"{round(size_b / 1024, 1)} KB"
+        code_block = ""
+        if size_b <= 90000:
+            st_f, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+            if st_f == 200 and isinstance(fd, dict) and fd.get("content"):
+                try:
+                    raw_bytes = base64.b64decode(fd["content"])
+                    if b"\x00" not in raw_bytes[:512]:
+                        preview = raw_bytes.decode("utf-8", errors="replace")[:2600]
+                        code_block = f"\n<pre><code>{esc(preview)}</code></pre>"
+                except Exception:
+                    pass
+        kb = InlineKeyboardMarkup([
+            [btn(ego_font("Edit"), callback_data=f"editf:{idx}", style="primary"), btn(ego_font("Download"), callback_data=f"dl:{idx}")],
+            [btn(ego_font("Explain"), callback_data=f"ai_file:{idx}"), btn(ego_font("Find Bugs"), callback_data=f"ai_bugs:{idx}")],
+            [btn(ego_font("Delete File"), callback_data=f"del_ask:{idx}", style="danger"), btn(ego_font("Rename"), callback_data=f"ren:{idx}")],
+            [btn(ego_font("Back"), callback_data="browse:")],
+        ])
+        return await _send_or_edit(
+            q.message,
+            f"<b>{esc(e['path'])}</b>  •  <code>{size_lbl}</code>{code_block}",
+            kb,
+        )
+
+    if data.startswith("editf:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        sess["awaiting"] = "edit_file_content"
+        sess["temp"]["edit_target"] = e
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Edit')} <code>{esc(e['path'])}</code></b>\n\n"
+            "Send the complete new content as a text message, or upload a replacement file.",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="browse:", style="danger")]]),
+        )
+
+    if data.startswith("ai_bugs:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        await _send_or_edit(q.message, f"Scanning <code>{esc(e['name'])}</code> for bugs &amp; security issues...", None)
+        st_f, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st_f != 200 or not fd.get("content"):
+            return await _send_or_edit(q.message, "Could not read file content.", InlineKeyboardMarkup([[btn(ego_font("Back"), callback_data="browse:")]]))
+        content = base64.b64decode(fd["content"]).decode("utf-8", errors="replace")[:9000]
+        ok, out = await ai_complete(
+            uid,
+            f"Hunt for bugs, logic flaws, edge cases, and security issues in this file ({e['path']}). "
+            f"List exact fixes concisely.\n\n{content}",
+        )
+        return await send_ai_output(
+            q.message,
+            f"Bug Scan — {e['name']}",
+            out,
+            InlineKeyboardMarkup([[btn(ego_font("Back to Files"), callback_data="browse:")]]),
+        )
+
+    if data.startswith("dl:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        st, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st == 200 and fd.get("content"):
+            bio = io.BytesIO(base64.b64decode(fd["content"]))
+            bio.name = e["name"]
+            await q.message.reply_document(document=bio, caption=f"<code>{esc(e['path'])}</code>", parse_mode=ParseMode.HTML)
+        elif fd.get("download_url"):
+            await q.message.reply_text(f"Download URL:\n{fd['download_url']}")
+        return
+
+    if data.startswith("ren:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        sess["awaiting"] = "rename_file"
+        sess["temp"]["rename_target"] = e
+        return await _send_or_edit(
+            q.message,
+            f"Send new filename for <code>{esc(e['name'])}</code> (or /cancel):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="browse:")]]),
+        )
+
+    if data.startswith("del_ask:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        return await _send_or_edit(
+            q.message,
+            f"Confirm delete <code>{esc(e['path'])}</code>?",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Yes, Delete", callback_data=f"del_ok:{idx}"), InlineKeyboardButton("Cancel", callback_data=f"entry:{idx}")]]),
+        )
+
+    if data.startswith("del_ok:"):
+        idx = int(data.split(":")[1])
+        e = sess["cached_entries"][idx]
+        st, resp = await gh_req(
+            rec["token"], "DELETE", f"/repos/{sess['repo']}/contents/{e['path']}",
+            json_body={"message": commit_msg(sess, f"Delete {e['path']}"), "sha": e["sha"], "branch": sess["branch"]},
+        )
+        await q.message.reply_text(
+            f"Deleted <code>{esc(e['path'])}</code>" if st in (200, 204) else f"Delete failed (HTTP {st}): {esc(resp.get('message', ''))}",
+            parse_mode=ParseMode.HTML,
+        )
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
+
+    if data == "new_file":
+        sess["awaiting"] = "new_file_name"
+        return await _send_or_edit(
+            q.message,
+            "Send the file path to create (e.g. <code>notes.txt</code> or <code>src/app.js</code>):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="repo_dash")]]),
+        )
+
+    if data == "branches":
+        st, bdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/branches")
+        branches = bdata if st == 200 and isinstance(bdata, list) else []
+        sess["cached_branches"] = [b["name"] for b in branches]
+        kb = [[InlineKeyboardButton(("• " if b == sess["branch"] else "") + b, callback_data=f"selbr:{i}")] for i, b in enumerate(sess["cached_branches"][:15])]
+        kb.append([InlineKeyboardButton("New Branch", callback_data="new_branch"), InlineKeyboardButton("Dashboard", callback_data="repo_dash")])
+        return await _send_or_edit(q.message, f"<b>Branches — {esc(sess['repo'])}</b>", InlineKeyboardMarkup(kb))
+
+    if data.startswith("selbr:"):
+        sess["branch"] = sess["cached_branches"][int(data.split(":")[1])]
+        sess["path"] = ""
+        return await render_repo_dashboard(q.message, uid, edit=True)
+
+    if data == "new_branch":
+        sess["awaiting"] = "new_branch"
+        return await _send_or_edit(q.message, f"Send new branch name (from <code>{esc(sess['branch'])}</code>):", InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="branches")]]))
+
+    if data == "commits":
+        st, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/commits", params={"sha": sess["branch"], "per_page": 8})
+        lines = []
+        if st == 200 and isinstance(cdata, list):
+            for c in cdata:
+                sha = c.get("sha", "")[:7]
+                m = esc((c.get("commit", {}).get("message", "") or "").splitlines()[0][:60])
+                lines.append(f"• <code>{sha}</code> — {m}")
+        text = f"<b>Recent Commits ({esc(sess['branch'])})</b>\n\n" + ("\n".join(lines) or "No commits found.")
+        return await _send_or_edit(q.message, text, InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]))
+
+    if data == "issues":
+        st, idata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/issues", params={"state": "open", "per_page": 10})
+        items = [i for i in (idata if st == 200 and isinstance(idata, list) else []) if "pull_request" not in i]
+        lines = [f"• <b>#{i['number']}</b> {esc(i['title'][:55])}" for i in items]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("New Issue", callback_data="new_issue")],
+            [InlineKeyboardButton("Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"<b>Open Issues ({len(items)})</b>\n\n" + ("\n".join(lines) or "No open issues."), kb)
+
+    if data == "new_issue":
+        sess["awaiting"] = "new_issue"
+        return await _send_or_edit(q.message, "Send issue title (optional second line = body):", InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="issues")]]))
+
+    if data == "prs":
+        st, pdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/pulls", params={"state": "open", "per_page": 10})
+        items = pdata if st == 200 and isinstance(pdata, list) else []
+        lines = [f"• <b>#{p['number']}</b> {esc(p['title'][:55])}" for p in items]
+        return await _send_or_edit(
+            q.message,
+            f"<b>Open Pull Requests ({len(items)})</b>\n\n" + ("\n".join(lines) or "No open pull requests."),
+            InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]),
+        )
+
+    if data == "actions":
+        st, wf_data = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/actions/workflows")
+        st_r, run_data = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/actions/runs", params={"per_page": 4})
+        wfs = wf_data.get("workflows", []) if st == 200 and isinstance(wf_data, dict) else []
+        sess["cached_wfs"] = wfs
+        kb = [[InlineKeyboardButton(f"Run: {w['name']}", callback_data=f"runwf:{i}")] for i, w in enumerate(wfs[:6])]
+        runs = run_data.get("workflow_runs", []) if st_r == 200 and isinstance(run_data, dict) else []
+        lines = []
+        for r in runs:
+            concl = r.get("conclusion") or r.get("status") or "queued"
+            lines.append(f"• {esc(r.get('name', 'Run'))} — <code>{concl}</code>")
+        kb.append([InlineKeyboardButton("Refresh", callback_data="actions"), InlineKeyboardButton("Dashboard", callback_data="repo_dash")])
+        return await _send_or_edit(q.message, "<b>GitHub Actions</b>\n\n" + ("\n".join(lines) or "No recent runs."), InlineKeyboardMarkup(kb))
+
+    if data.startswith("runwf:"):
+        wf = sess["cached_wfs"][int(data.split(":")[1])]
+        st, resp = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/actions/workflows/{wf['id']}/dispatches", json_body={"ref": sess["branch"]})
+        await q.message.reply_text("Workflow triggered." if st == 204 else f"Failed (HTTP {st}): {esc(resp.get('message', ''))}")
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "releases":
+        st, rdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/releases", params={"per_page": 6})
+        items = rdata if st == 200 and isinstance(rdata, list) else []
+        lines = [f"• <code>{esc(r['tag_name'])}</code> — {esc(r.get('name') or '')}" for r in items]
+        return await _send_or_edit(
+            q.message,
+            f"<b>Releases ({len(items)})</b>\n\n" + ("\n".join(lines) or "No releases yet."),
+            InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]),
+        )
+
+    if data == "collabs":
+        st, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/collaborators")
+        items = cdata if st == 200 and isinstance(cdata, list) else []
+        lines = [f"• @{esc(u['login'])}" for u in items]
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Add Collaborator", callback_data="add_collab")],
+            [InlineKeyboardButton("Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"<b>Collaborators ({len(items)})</b>\n\n" + ("\n".join(lines) or "None."), kb)
+
+    if data == "add_collab":
+        sess["awaiting"] = "add_collab"
+        return await _send_or_edit(q.message, "Send GitHub username to invite:", InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="collabs")]]))
+
+    if data == "readme":
+        st, rd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/readme", params={"ref": sess["branch"]})
+        if st == 200 and rd.get("content"):
+            content = base64.b64decode(rd["content"]).decode("utf-8", errors="replace")[:3500]
+            return await _send_or_edit(q.message, f"<b>README.md</b>\n\n<pre>{esc(content)}</pre>", InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]))
+        return await _send_or_edit(q.message, "No README found.", InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]))
+
+    if data == "star_repo":
+        st_c, _ = await gh_req(rec["token"], "GET", f"/user/starred/{sess['repo']}")
+        if st_c == 204:
+            await gh_req(rec["token"], "DELETE", f"/user/starred/{sess['repo']}")
+            await q.message.reply_text("Unstarred repository.")
+        else:
+            await gh_req(rec["token"], "PUT", f"/user/starred/{sess['repo']}")
+            await q.message.reply_text("Starred repository.")
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "fork_repo":
+        st, resp = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/forks")
+        await q.message.reply_text(f"Forked to <code>{esc(resp.get('full_name', ''))}</code>" if st in (200, 202) else f"Fork failed (HTTP {st}).", parse_mode=ParseMode.HTML)
+        return
+
+    if data == "dl_zip":
+        await q.message.reply_text("Downloading repository ZIP...")
+        st, zbytes = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/zipball/{sess['branch']}", raw=True)
+        if st == 200 and zbytes:
+            bio = io.BytesIO(zbytes)
+            bio.name = f"{sess['repo'].split('/')[-1]}-{sess['branch']}.zip"
+            await q.message.reply_document(document=bio, caption=f"<code>{esc(sess['repo'])}</code> ({esc(sess['branch'])})", parse_mode=ParseMode.HTML)
+        else:
+            await q.message.reply_text(f"ZIP download failed (HTTP {st}).")
+        return
+
+    if data == "settings":
+        st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+        is_priv = r.get("private", False) if st == 200 else False
+        vis_btn = "Make Public" if is_priv else "Make Private"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton(vis_btn, callback_data="toggle_vis")],
+            [InlineKeyboardButton("Delete Repository", callback_data="del_repo_ask")],
+            [InlineKeyboardButton("Dashboard", callback_data="repo_dash")],
+        ])
+        return await _send_or_edit(q.message, f"<b>Settings — {esc(sess['repo'])}</b>\nVisibility: <code>{'Private' if is_priv else 'Public'}</code>", kb)
+
+    if data == "toggle_vis":
+        st, r = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}")
+        new_priv = not r.get("private", False)
+        st2, _ = await gh_req(rec["token"], "PATCH", f"/repos/{sess['repo']}", json_body={"private": new_priv})
+        await q.message.reply_text(f"Visibility updated: <b>{'Private' if new_priv else 'Public'}</b>." if st2 == 200 else f"Failed (HTTP {st2}).", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "del_repo_ask":
+        return await _send_or_edit(
+            q.message,
+            f"<b>PERMANENTLY DELETE</b> <code>{esc(sess['repo'])}</code>?\nThis cannot be undone.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("YES, DELETE", callback_data="del_repo_ok"), InlineKeyboardButton("Cancel", callback_data="settings")]]),
+        )
+
+    if data == "del_repo_ok":
+        st, _ = await gh_req(rec["token"], "DELETE", f"/repos/{sess['repo']}")
+        if st == 204:
+            old = sess["repo"]
+            sess["repo"] = None
+            await q.message.reply_text(f"Deleted <code>{esc(old)}</code>.", parse_mode=ParseMode.HTML)
+            return await show_repos(q.message, uid, 0, edit=False)
+        return await q.message.reply_text(f"Delete failed (HTTP {st}) — check delete_repo scope.")
+
+
+# ---------------------------------------------------------------------------
+# Text, Media & Document Handlers
+# ---------------------------------------------------------------------------
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    sess = get_sess(uid)
+    lang = get_user_lang(uid) or "en"
+    mode = sess.get("awaiting")
+    txt = (update.effective_message.text or "").strip()
+    if not mode:
+        rec = get_user_record(uid)
+        if rec:
+            m = re.match(r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", txt)
+            if m:
+                full = f"{m.group(1)}/{m.group(2)}"
+                st, rinfo = await gh_req(rec["token"], "GET", f"/repos/{full}")
+                if st == 200 and isinstance(rinfo, dict) and rinfo.get("full_name"):
+                    sess["repo"] = rinfo["full_name"]
+                    sess["branch"] = rinfo.get("default_branch") or "main"
+                    sess["path"] = ""
+                    save_user_prefs(uid, repo=sess["repo"], branch=sess["branch"])
+                    return await render_repo_dashboard(update.effective_message, uid, edit=False)
+        return
+
+    if mode == "owner_ban_toggle" and is_owner_id(uid):
+        sess["awaiting"] = None
+        if not txt.isdigit():
+            return await update.effective_message.reply_text("Send a valid numeric User ID.", reply_markup=owner_panel_kb())
+        tid = int(txt)
+        if is_owner_id(tid):
+            return await update.effective_message.reply_text("Cannot ban the owner.", reply_markup=owner_panel_kb())
+        currently = is_banned(tid)
+        set_banned(tid, not currently)
+        label = "UNBANNED" if currently else "BANNED"
+        return await update.effective_message.reply_text(
+            f"User <code>{tid}</code> is now <b>{label}</b>.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
+
+    if mode == "owner_broadcast" and is_owner_id(uid):
+        sess["awaiting"] = None
+        ids = get_all_bot_user_ids()
+        sent = 0
+        failed = 0
+        status = await update.effective_message.reply_text(f"Broadcasting to {len(ids)} users...")
+        for target_id in ids:
+            try:
+                await update.effective_message.copy(chat_id=target_id)
+                sent += 1
+            except Exception:
+                failed += 1
+        return await status.edit_text(
+            f"<b>Broadcast Complete</b>\nSent: <code>{sent}</code>\nFailed: <code>{failed}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
+
+    if mode == "ai_key":
+        try:
+            await update.effective_message.delete()
+        except Exception:
+            pass
+        sess["awaiting"] = None
+        if txt.startswith("AIza"):
+            prov = "gemini"
+        elif txt.startswith("gsk_"):
+            prov = "groq"
+        else:
+            return await update.effective_message.chat.send_message(
+                "Invalid AI key format. Use a Gemini key (<code>AIza...</code>) or Groq key (<code>gsk_...</code>).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=ai_studio_kb(uid, sess),
+            )
+        save_user_ai_key(uid, prov, txt)
+        return await update.effective_message.chat.send_message(
+            f"Saved your <b>{prov.title()}</b> key securely (encrypted).\n\n" + ai_studio_text(uid, sess),
+            parse_mode=ParseMode.HTML,
+            reply_markup=ai_studio_kb(uid, sess),
+        )
+
+    if mode == "ai_ask":
+        sess["awaiting"] = None
+        wait = await update.effective_message.reply_text("Thinking...")
+        ctx = ""
+        rec_a = get_user_record(uid)
+        if rec_a and sess.get("repo"):
+            ctx = await fetch_repo_snapshot(rec_a["token"], sess["repo"], sess["branch"]) + "\n\n"
+        ok, ans = await ai_complete(uid, ctx + f"User question:\n{txt}")
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        return await send_ai_output(update.effective_message, "AI Answer" if ok else "AI Notice", ans, ai_studio_kb(uid, sess))
+
+    if mode == "token":
+        try:
+            await update.effective_message.delete()
+        except Exception:
+            pass
+        sess["awaiting"] = None
+        if not (txt.startswith("ghp_") or txt.startswith("github_pat_")):
+            return await update.effective_message.chat.send_message(
+                "Invalid token format. Use a GitHub Classic Token starting with <code>ghp_...</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_kb(uid, get_user_record(uid), sess),
+            )
+        st, udata, hdrs = await gh_req_headers(txt, "GET", "/user")
+        if st != 200 or not isinstance(udata, dict) or not udata.get("login"):
+            return await update.effective_message.chat.send_message(
+                f"GitHub rejected token (HTTP {st}).",
+                parse_mode=ParseMode.HTML,
+                reply_markup=home_kb(uid, get_user_record(uid), sess),
+            )
+        login = udata["login"]
+        scopes = hdrs.get("X-OAuth-Scopes") or hdrs.get("x-oauth-scopes") or ""
+        scope_list = [s.strip() for s in scopes.split(",") if s.strip()]
+        warn = ""
+        if txt.startswith("ghp_") and scope_list:
+            missing = [s for s in ("repo", "workflow") if s not in scope_list]
+            if missing:
+                warn = f"\n<i>Note: missing scope(s): <code>{', '.join(missing)}</code></i>"
+        save_user_token(uid, login, txt)
+        sess["repo"] = None
+        save_user_prefs(uid, repo="")
+        rec = get_user_record(uid)
+        pub_n = udata.get("public_repos", 0)
+        return await update.effective_message.chat.send_message(
+            tr(lang, "connected").format(login=esc(login))
+            + f"\nPublic repos: <code>{pub_n}</code>{warn}\n\n"
+            + home_text(uid, rec, sess),
+            parse_mode=ParseMode.HTML,
+            reply_markup=home_kb(uid, rec, sess),
+        )
+
+    rec = get_user_record(uid)
+    if not rec:
+        return
+
+    if mode == "edit_file_content":
+        sess["awaiting"] = None
+        target = sess["temp"].pop("edit_target", None)
+        if not target or not sess.get("repo"):
+            return await render_repo_dashboard(update.effective_message, uid, edit=False)
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": target["path"], "bytes": (update.effective_message.text or "").encode("utf-8")}],
+            commit_msg(sess, f"Update {target['path']}"),
+        )
+        await update.effective_message.reply_text(
+            f"<b>{'Updated:' if ok else 'Error:'}</b> {esc(info)}",
+            parse_mode=ParseMode.HTML,
+        )
+        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
+
+    if mode == "edit_gh_bio":
+        sess["awaiting"] = None
+        st, _ = await gh_req(rec["token"], "PATCH", "/user", json_body={"bio": txt})
+        msg = "GitHub bio updated." if st == 200 else f"Failed to update bio (HTTP {st})."
+        return await update.effective_message.reply_text(
+            msg,
+            reply_markup=InlineKeyboardMarkup([[btn(ego_font("Profile"), callback_data="gh_profile", style="primary")]]),
+        )
+
+    if mode == "global_repo_search":
+        sess["awaiting"] = None
+        st, res = await gh_req(rec["token"], "GET", "/search/repositories", params={"q": txt, "per_page": 8})
+        items = res.get("items", []) if st == 200 and isinstance(res, dict) else []
+        if not items:
+            return await update.effective_message.reply_text("No GitHub repositories found.", reply_markup=InlineKeyboardMarkup([[btn(ego_font("Back"), callback_data="search_hub")]]))
+        sess["cached_repos"] = items
+        rows = [[btn(f"★ {r.get('stargazers_count',0)}  {r['full_name']}", callback_data=f"selrepo:{i}")] for i, r in enumerate(items[:8])]
+        rows.append([btn(ego_font("Search Again"), callback_data="search_hub", style="primary"), btn(ego_font("Home"), callback_data="home")])
+        return await update.effective_message.reply_text(
+            f"<b>{ego_font('GitHub Repos')}:</b> <code>{esc(txt)}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    if mode == "global_user_search":
+        sess["awaiting"] = None
+        st, res = await gh_req(rec["token"], "GET", "/search/users", params={"q": txt, "per_page": 10})
+        items = res.get("items", []) if st == 200 and isinstance(res, dict) else []
+        lines = [f"• <a href=\"{u['html_url']}\">@{esc(u['login'])}</a>" for u in items[:10]]
+        body = "\n".join(lines) if lines else "<i>No users found.</i>"
+        return await update.effective_message.reply_text(
+            f"<b>{ego_font('GitHub Users')}:</b> <code>{esc(txt)}</code>\n\n<blockquote>{body}</blockquote>",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([[btn(ego_font("Search Again"), callback_data="search_hub", style="primary"), btn(ego_font("Home"), callback_data="home")]]),
+        )
+
+    if mode == "repo_search":
+        sess["awaiting"] = None
+        return await run_repo_search(update.effective_message, uid, txt.lower(), edit=False)
+
+    if mode == "new_repo_name":
+        parts = txt.split()
+        rname = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0]).strip("-")
+        is_priv = not (len(parts) > 1 and parts[1].lower() == "public")
+        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv, "create_repo_after": True}
+        sess["pending_files"] = []
+        sess["awaiting"] = "upload_queue"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Create empty repo", callback_data="upload_done")],
+            [InlineKeyboardButton("Cancel", callback_data="upload_cancel")],
+        ])
+        return await update.effective_message.reply_text(
+            f"Ready to create <code>{esc(rname)}</code> ({'Private' if is_priv else 'Public'}).\n\n"
+            "Send files or a <b>.zip</b> now to include them, or tap <b>Create empty repo</b>:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
+    if mode == "new_file_name":
+        sess["temp"]["new_file_path"] = txt.strip("/")
+        sess["awaiting"] = "new_file_body"
+        return await update.effective_message.reply_text(f"Send content for <code>{esc(sess['temp']['new_file_path'])}</code>:", parse_mode=ParseMode.HTML)
+
+    if mode == "new_file_body":
+        fpath = sess["temp"].pop("new_file_path", "note.txt")
+        sess["awaiting"] = None
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": fpath, "bytes": txt.encode("utf-8")}],
+            commit_msg(sess, f"Create {fpath}"),
+        )
+        await update.effective_message.reply_text(("Done: " if ok else "Error: ") + esc(info), parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "rename_file":
+        e = sess["temp"].pop("rename_target", None)
+        sess["awaiting"] = None
+        if not e:
+            return
+        new_name = clean_filename(txt)
+        parent = "/".join(e["path"].split("/")[:-1])
+        new_path = f"{parent}/{new_name}" if parent else new_name
+        st_g, fd = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/contents/{e['path']}", params={"ref": sess["branch"]})
+        if st_g != 200 or not fd.get("content"):
+            return await update.effective_message.reply_text(f"Read failed (HTTP {st_g}).")
+        st_p, _ = await gh_req(rec["token"], "PUT", f"/repos/{sess['repo']}/contents/{new_path}", json_body={
+            "message": commit_msg(sess, f"Rename {e['path']} -> {new_path}"),
+            "content": fd["content"].replace("\n", ""),
+            "branch": sess["branch"],
+        })
+        if st_p in (200, 201):
+            await gh_req(rec["token"], "DELETE", f"/repos/{sess['repo']}/contents/{e['path']}", json_body={
+                "message": commit_msg(sess, f"Remove old {e['path']}"),
+                "sha": e["sha"],
+                "branch": sess["branch"],
+            })
+            await update.effective_message.reply_text(f"Renamed to <code>{esc(new_path)}</code>", parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(f"Rename failed (HTTP {st_p}).")
+        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
+
+    if mode == "new_branch":
+        sess["awaiting"] = None
+        st_ref, ref_d = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/git/ref/heads/{sess['branch']}")
+        if st_ref != 200:
+            return await update.effective_message.reply_text("Failed to read source branch.")
+        st_n, nd = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/git/refs", json_body={
+            "ref": f"refs/heads/{txt.strip()}",
+            "sha": ref_d["object"]["sha"],
+        })
+        if st_n in (200, 201):
+            sess["branch"] = txt.strip()
+            await update.effective_message.reply_text(f"Switched to <code>{esc(sess['branch'])}</code>", parse_mode=ParseMode.HTML)
+        else:
+            await update.effective_message.reply_text(f"Branch failed (HTTP {st_n}): {esc(nd.get('message', ''))}")
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "new_issue":
+        sess["awaiting"] = None
+        lines = txt.splitlines()
+        title, body = lines[0], "\n".join(lines[1:])
+        st_i, id_d = await gh_req(rec["token"], "POST", f"/repos/{sess['repo']}/issues", json_body={"title": title, "body": body})
+        await update.effective_message.reply_text(f"Created Issue #{id_d.get('number')}" if st_i in (200, 201) else f"Issue failed (HTTP {st_i}).")
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+    if mode == "add_collab":
+        sess["awaiting"] = None
+        username = txt.lstrip("@").strip()
+        st_c, cd = await gh_req(rec["token"], "PUT", f"/repos/{sess['repo']}/collaborators/{username}")
+        await update.effective_message.reply_text(f"Invited @{esc(username)}" if st_c in (201, 204) else f"Invite failed (HTTP {st_c}): {esc(cd.get('message', ''))}", parse_mode=ParseMode.HTML)
+        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+
+
+async def on_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    sess = get_sess(uid)
+    mode = sess.get("awaiting")
+    msg = update.effective_message
+    if not msg:
+        return
+
+    if mode == "owner_media":
+        sess["awaiting"] = None
+        if msg.photo:
+            set_setting("start_media_id", msg.photo[-1].file_id)
+            set_setting("start_media_type", "photo")
+        elif msg.video:
+            set_setting("start_media_id", msg.video.file_id)
+            set_setting("start_media_type", "video")
+        elif msg.animation:
+            set_setting("start_media_id", msg.animation.file_id)
+            set_setting("start_media_type", "animation")
+        return await msg.reply_text("Start banner saved. Send /start to preview.", reply_markup=owner_panel_kb())
+
+    if mode == "owner_broadcast":
+        sess["awaiting"] = None
+        ids = get_all_bot_user_ids()
+        sent = 0
+        failed = 0
+        status = await msg.reply_text(f"Broadcasting to {len(ids)} users...")
+        for target_id in ids:
+            try:
+                await msg.copy(chat_id=target_id)
+                sent += 1
+            except Exception:
+                failed += 1
+        return await status.edit_text(
+            f"<b>Broadcast Complete</b>\nSent: <code>{sent}</code>\nFailed: <code>{failed}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=owner_panel_kb(),
+        )
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    touch_bot_user(update.effective_user)
+    uid = update.effective_user.id
+    rec = get_user_record(uid)
+    sess = get_sess(uid)
+    if not rec:
+        return await update.effective_message.reply_text("Connect your GitHub token first using /login.")
+    doc = update.effective_message.document
+    if not doc:
+        return
+    if sess.get("awaiting") == "edit_file_content" and sess["temp"].get("edit_target") and sess.get("repo"):
+        target = sess["temp"].pop("edit_target")
+        sess["awaiting"] = None
+        tg_file = await doc.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": target["path"], "bytes": raw}],
+            commit_msg(sess, f"Replace {target['path']}"),
+        )
+        await update.effective_message.reply_text(
+            f"<b>{'Replaced:' if ok else 'Error:'}</b> {esc(info)}",
+            parse_mode=ParseMode.HTML,
+        )
+        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
+    orig_name = doc.file_name or "file.bin"
+    cleaned = clean_filename(orig_name)
+    prefix = (update.effective_message.caption or sess.get("path") or "").strip().strip("/")
+
+    tg_file = await doc.get_file()
+    raw = bytes(await tg_file.download_as_bytearray())
+
+    added = 0
+    stripped_note = ""
+    if cleaned.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(raw)):
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            file_infos = [
+                info for info in zf.infolist()
+                if not info.is_dir() and not info.filename.startswith("__MACOSX/")
+            ]
+            drop_root = strip_zip_wrapper([info.filename for info in file_infos])
+            if drop_root:
+                stripped_note = " <i>(wrapper folder stripped)</i>"
+            for info in file_infos:
+                raw_parts = info.filename.strip("/").split("/")
+                if drop_root and len(raw_parts) > 1:
+                    raw_parts = raw_parts[1:]
+                parts = [
+                    clean_filename(pt) if i == len(raw_parts) - 1 else pt
+                    for i, pt in enumerate(raw_parts)
+                ]
+                dest = "/".join([pt for pt in [prefix] + parts if pt])
+                sess["pending_files"].append({"path": dest, "bytes": zf.read(info.filename)})
+                added += 1
+    else:
+        dest = f"{prefix}/{cleaned}" if prefix else cleaned
+        sess["pending_files"].append({"path": dest, "bytes": raw})
+        added = 1
+
+    sess["awaiting"] = "upload_queue"
+    total_p = len(sess["pending_files"])
+    preview = "\n".join(f"• <code>{esc(f['path'])}</code>" for f in sess["pending_files"][-6:])
+    if total_p > 6:
+        preview = f"<i>({total_p - 6} earlier queued)</i>\n" + preview
+
+    # Smart Quick-Pick if user sent a file before choosing a repo
+    if not sess.get("repo") and not sess["temp"].get("create_repo_after"):
+        repos = sess.get("cached_repos") or []
+        if not repos:
+            st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+            if st == 200 and isinstance(data, list):
+                repos = data
+                sess["cached_repos"] = repos
+        kb_rows = []
+        for idx, r in enumerate(repos[:5]):
+            tag = "🔒" if r.get("private") else "🌐"
+            kb_rows.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"qpick:{idx}")])
+        kb_rows.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+        return await update.effective_message.reply_text(
+            f"<b>+{added} file(s) queued • {total_p} pending</b>{stripped_note}\n{preview}\n\n"
+            "Pick a repository to upload to:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb_rows),
+        )
+
+    is_new_repo = bool(sess["temp"].get("create_repo_after"))
+    done_lbl = "Done — create repo" if is_new_repo else f"Done — upload ({total_p})"
+    target_lbl = (
+        f"New repo: <code>{esc(sess['temp'].get('new_repo_name', ''))}</code>"
+        if is_new_repo
+        else f"Target: <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)"
+    )
+    kb_btns = [[InlineKeyboardButton(done_lbl, callback_data="upload_done")]]
+    if not is_new_repo:
+        kb_btns.append([InlineKeyboardButton("AI Commit & Upload", callback_data="upload_ai_done")])
+    kb_btns.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+    kb = InlineKeyboardMarkup(kb_btns)
+    await update.effective_message.reply_text(
+        f"<b>+{added} file(s) • {total_p} pending</b>{stripped_note}\n{target_lbl}\n{preview}\n\n"
+        "Send more files or tap <b>Done</b>.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Health Check Server & Main
+# ---------------------------------------------------------------------------
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"EGO-GITBOT v6.0 Ultimate Online")
+
+    def log_message(self, format, *args):
+        return
+
+
+async def _post_init(application: Application):
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Open home menu"),
+            BotCommand("repos", "Browse repositories"),
+            BotCommand("search", "Search repositories"),
+            BotCommand("upload", "Upload files or ZIP"),
+            BotCommand("ai", "AI Studio & code helper"),
+            BotCommand("status", "Account & API status"),
+            BotCommand("login", "Connect GitHub token"),
+            BotCommand("logout", "Disconnect token"),
+            BotCommand("cancel", "Cancel current action"),
+        ])
+        if OWNER_ID:
+            from telegram import BotCommandScopeChat
+            try:
+                await application.bot.set_my_commands(
+                    [
+                        BotCommand("start", "Open home menu"),
+                        BotCommand("owner", "Private Owner Suite"),
+                        BotCommand("broadcast", "Broadcast to all users"),
+                        BotCommand("users", "Recent users list"),
+                        BotCommand("ban", "Ban user by ID"),
+                        BotCommand("unban", "Unban user by ID"),
+                        BotCommand("maint", "Toggle maintenance"),
+                        BotCommand("backup", "Export DB backup"),
+                        BotCommand("ai", "AI Studio"),
+                        BotCommand("repos", "Browse repositories"),
+                    ],
+                    scope=BotCommandScopeChat(chat_id=OWNER_ID),
+                )
+            except Exception:
+                pass
+    except Exception as exc:
+        log.warning("Could not set bot commands: %s", exc)
+
+
+def main():
+    init_db()
+    threading.Thread(
+        target=lambda: HTTPServer(("0.0.0.0", PORT), HealthHandler).serve_forever(),
+        daemon=True,
+    ).start()
+
+    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("owner", cmd_owner))
+    app.add_handler(CommandHandler("users", cmd_users))
+    app.add_handler(CommandHandler("ban", cmd_ban))
+    app.add_handler(CommandHandler("unban", cmd_unban))
+    app.add_handler(CommandHandler("maint", cmd_maint))
+    app.add_handler(CommandHandler("backup", cmd_backup))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CommandHandler("login", cmd_login))
+    app.add_handler(CommandHandler("logout", cmd_logout))
+    app.add_handler(CommandHandler("repos", cmd_repos))
+    app.add_handler(CommandHandler("search", cmd_search))
+    app.add_handler(CommandHandler("upload", cmd_upload))
+    app.add_handler(CommandHandler("ai", cmd_ai))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.VIDEO | filters.ANIMATION, on_media))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    log.info("EGO-GITBOT v6.0 (Colored Buttons + Full Control Panel + AI) started! OWNER_ID=%s PORT=%s", OWNER_ID, PORT)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

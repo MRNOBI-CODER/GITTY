@@ -89,7 +89,7 @@ if not BOT_TOKEN:
 GH_API = "https://api.github.com"
 TOKEN_CREATE_URL = "https://github.com/settings/tokens/new?scopes=repo,workflow&description=EGO-GITBOT"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 
@@ -1542,10 +1542,10 @@ def ai_status_label(uid: int) -> str:
 
 
 GEMINI_SMART_CHAIN = [
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-2.5-flash",
 ]
 GROQ_SMART_CHAIN = [
     "llama-3.3-70b-versatile",
@@ -1570,8 +1570,8 @@ async def _call_gemini(api_key: str, prompt: str, system: str) -> tuple[bool, st
 
     endpoints = (
         [
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent",
             "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent",
         ]
         if api_key.startswith("AQ.")
         else [
@@ -2130,9 +2130,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cur = get_preferred_model()
         choices = [
             ("auto", "Auto Smart (Latest)"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+            ("gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite"),
+            ("gemini-3.5-flash", "Gemini 3.5 Flash"),
             ("gemini-3-flash-preview", "Gemini 3 Flash"),
-            ("gemini-2.5-pro", "Gemini 2.5 Pro"),
             ("llama-3.3-70b-versatile", "Groq Llama 3.3 70B"),
         ]
         rows = []

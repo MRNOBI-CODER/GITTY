@@ -74,6 +74,7 @@ _load_dotenv_file()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0").strip() or "0")
+LOGGER_ID = int(os.getenv("LOGGER_ID", "0").strip() or "0")
 PORT = int(os.getenv("PORT", "8080"))
 DB_PATH = os.getenv("DB_PATH", "ego_gitbot.db")
 SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
@@ -369,10 +370,15 @@ def is_owner_id(uid: int) -> bool:
     return bool(OWNER_ID and uid == OWNER_ID)
 
 
-def touch_bot_user(user):
+def touch_bot_user(user) -> bool:
+    """Upsert user into bot_users. Returns True if this is a brand-new user."""
     if not user:
-        return
+        return False
     with sqlite3.connect(DB_PATH) as conn:
+        existed = conn.execute(
+            "SELECT 1 FROM bot_users WHERE user_id=?",
+            (user.id,),
+        ).fetchone() is not None
         conn.execute(
             """
             INSERT INTO bot_users (user_id, first_name, username)
@@ -384,6 +390,74 @@ def touch_bot_user(user):
             (user.id, user.first_name or "", user.username or ""),
         )
         conn.commit()
+    return not existed
+
+
+def get_logger_id() -> int:
+    saved = get_setting("logger_id")
+    if saved is not None:
+        try:
+            return int(saved)
+        except Exception:
+            return 0
+    if LOGGER_ID:
+        return LOGGER_ID
+    return OWNER_ID
+
+
+async def send_log_event(bot, html_text: str):
+    chat_id = get_logger_id()
+    if not chat_id:
+        return
+    try:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=html_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception as exc:
+        log.warning("Logger send failed (chat_id=%s): %s", chat_id, exc)
+
+
+async def log_bot_started(bot):
+    try:
+        me = await bot.get_me()
+        bot_name = esc(me.first_name or "EGO GitBot")
+        bot_un = f"@{esc(me.username)}" if me.username else f"ID:{me.id}"
+    except Exception:
+        bot_name, bot_un = "EGO GitBot", "—"
+    ai_lbl = "Active" if (GEMINI_API_KEY or GROQ_API_KEY) else "User Keys"
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    text = (
+        f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
+        f"<blockquote>"
+        f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
+        f"{ego_font('Version')}: <code>v6.2</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
+        f"{ego_font('Time')}: <code>{ts}</code>"
+        f"</blockquote>"
+    )
+    await send_log_event(bot, text)
+
+
+async def log_new_user(bot, user):
+    if not user or is_owner_id(user.id):
+        return
+    fname = esc(user.full_name or user.first_name or "User")
+    uname = f"@{esc(user.username)}" if user.username else "<i>None</i>"
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    text = (
+        f"<b>✦ {ego_font('New User Started Bot')}</b>\n\n"
+        f"<blockquote>"
+        f"{ego_font('Name')}: <a href=\"tg://user?id={user.id}\">{fname}</a>\n"
+        f"{ego_font('Username')}: {uname}\n"
+        f"{ego_font('User Id')}: <code>{user.id}</code>\n"
+        f"{ego_font('Total Users')}: <code>{count_bot_users()}</code>\n"
+        f"{ego_font('Time')}: <code>{ts}</code>"
+        f"</blockquote>"
+    )
+    await send_log_event(bot, text)
 
 
 def get_user_lang(uid: int) -> str:
@@ -807,9 +881,10 @@ def owner_panel_text() -> str:
         f"{ego_font('GitHub Linked')}: <code>{count_users()}</code>  •  {ego_font('Ai Keys')}: <code>{count_ai_users()}</code>\n"
         f"{ego_font('Server Ai')}: <code>{srv_ai}</code>\n"
         f"{ego_font('Start Banner')}: <code>{has_pic}</code>  •  {ego_font('Maint')}: <code>{maint}</code>\n"
+        f"{ego_font('Logger')}: <code>{get_logger_id() or 'OFF'}</code>\n"
         f"{ego_font('Db Size')}: <code>{db_kb} KB</code>  •  {ego_font('Uptime')}: <code>{fmt_uptime()}</code>"
         f"</blockquote>\n\n"
-        f"<b>{ego_font('Commands')}:</b> <code>/owner</code>  <code>/broadcast</code>  <code>/users</code>  <code>/ban</code>  <code>/unban</code>  <code>/maint</code>  <code>/backup</code>"
+        f"<b>{ego_font('Commands')}:</b> <code>/owner</code>  <code>/broadcast</code>  <code>/users</code>  <code>/ban</code>  <code>/unban</code>  <code>/maint</code>  <code>/backup</code>  <code>/setlogger</code>"
     )
 
 
@@ -829,7 +904,11 @@ def owner_panel_kb() -> InlineKeyboardMarkup:
             InlineKeyboardButton(ego_font("Ban / Unban"), callback_data="owner_ban_menu"),
         ],
         [
+            InlineKeyboardButton(ego_font("Set Logger"), callback_data="owner_set_logger"),
             InlineKeyboardButton(ego_font("Export Backup"), callback_data="owner_backup"),
+        ],
+        [
+            btn(ego_font("Ai Model"), callback_data="owner_ai_model", style="primary"),
             InlineKeyboardButton(ego_font("All Commands"), callback_data="owner_cmds"),
         ],
         [
@@ -1110,7 +1189,9 @@ async def commit_files_atomic(token: str, repo: str, branch: str, files: list[di
 # Commands
 # ---------------------------------------------------------------------------
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    touch_bot_user(update.effective_user)
+    is_new_user = touch_bot_user(update.effective_user)
+    if is_new_user:
+        asyncio.create_task(log_new_user(context.bot, update.effective_user))
     uid = update.effective_user.id
     if is_banned(uid):
         return await update.effective_message.reply_text(f"<b>{ego_font('Access Restricted')}</b>", parse_mode=ParseMode.HTML)
@@ -1211,6 +1292,29 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Cancel"), callback_data="owner_panel")]]),
     )
+
+
+async def cmd_setlogger(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if not is_owner_id(uid):
+        return
+    if not context.args:
+        return await update.effective_message.reply_text(
+            f"<b>{ego_font('Logger Config')}</b>\n\n"
+            f"Current: <code>{get_logger_id() or 'OFF'}</code>\n"
+            "Usage: <code>/setlogger -1001234567890</code> or <code>/setlogger off</code>",
+            parse_mode=ParseMode.HTML,
+        )
+    arg = context.args[0].strip().lower()
+    if arg in ("off", "0", "none"):
+        set_setting("logger_id", "0")
+        return await update.effective_message.reply_text("Logger turned <b>OFF</b>.", parse_mode=ParseMode.HTML)
+    try:
+        cid = int(arg)
+    except ValueError:
+        return await update.effective_message.reply_text("Send a valid numeric chat ID (e.g. <code>-1001234567890</code>).", parse_mode=ParseMode.HTML)
+    set_setting("logger_id", str(cid))
+    await update.effective_message.reply_text(f"Logger set to <code>{cid}</code>.", parse_mode=ParseMode.HTML)
 
 async def cmd_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
@@ -1437,56 +1541,114 @@ def ai_status_label(uid: int) -> str:
     return "Not configured"
 
 
+GEMINI_SMART_CHAIN = [
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+]
+GROQ_SMART_CHAIN = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+]
+
+
+def get_preferred_model() -> str:
+    return (get_setting("ai_model") or "auto").strip()
+
+
 async def _call_gemini(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
-    if api_key.startswith("AQ."):
-        url = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{GEMINI_MODEL}:generateContent"
-    else:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    pref = get_preferred_model()
+    models = []
+    if pref and pref != "auto" and pref.startswith("gemini"):
+        models.append(pref)
+    if GEMINI_MODEL and GEMINI_MODEL not in models:
+        models.append(GEMINI_MODEL)
+    for m in GEMINI_SMART_CHAIN:
+        if m not in models:
+            models.append(m)
+
+    endpoints = (
+        [
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/{m}:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+        ]
+        if api_key.startswith("AQ.")
+        else [
+            "https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+        ]
+    )
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 1800},
     }
-    timeout = aiohttp.ClientTimeout(total=45)
+    last_err = "AI request failed."
+    timeout = aiohttp.ClientTimeout(total=40)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=payload) as resp:
-            data = await resp.json(content_type=None)
-            if resp.status != 200:
-                msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
-                return False, f"AI error: {msg}"
-            cands = data.get("candidates") or []
-            if not cands:
-                return False, "AI returned no response."
-            parts = (cands[0].get("content") or {}).get("parts") or []
-            text = "".join(p.get("text", "") for p in parts).strip()
-            return (True, text) if text else (False, "AI returned empty text.")
+        for ep in endpoints:
+            for model_id in models:
+                url = ep.format(m=model_id)
+                try:
+                    async with session.post(url, headers=headers, json=payload) as resp:
+                        data = await resp.json(content_type=None)
+                        if resp.status == 200:
+                            cands = data.get("candidates") or []
+                            if cands:
+                                parts = (cands[0].get("content") or {}).get("parts") or []
+                                text = "".join(pt.get("text", "") for pt in parts).strip()
+                                if text:
+                                    return True, text
+                        msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
+                        last_err = f"AI error ({model_id}): {msg}"
+                        # If API is disabled on this endpoint, skip remaining models on this endpoint
+                        if resp.status == 403 and "disabled" in msg.lower():
+                            break
+                except Exception as exc:
+                    last_err = f"AI error ({model_id}): {exc}"
+    return False, last_err
 
 
 async def _call_groq(api_key: str, prompt: str, system: str) -> tuple[bool, str]:
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    payload = {
-        "model": GROQ_MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.4,
-        "max_tokens": 1800,
-    }
-    timeout = aiohttp.ClientTimeout(total=45)
+    pref = get_preferred_model()
+    models = []
+    if pref and pref != "auto" and not pref.startswith("gemini"):
+        models.append(pref)
+    if GROQ_MODEL and GROQ_MODEL not in models:
+        models.append(GROQ_MODEL)
+    for m in GROQ_SMART_CHAIN:
+        if m not in models:
+            models.append(m)
+    last_err = "Groq request failed."
+    timeout = aiohttp.ClientTimeout(total=40)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=payload) as resp:
-            data = await resp.json(content_type=None)
-            if resp.status != 200:
-                msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
-                return False, f"Groq error: {msg}"
-            choices = data.get("choices") or []
-            if not choices:
-                return False, "Groq returned no response."
-            text = ((choices[0].get("message") or {}).get("content") or "").strip()
-            return (True, text) if text else (False, "Groq returned empty text.")
+        for model_id in models:
+            payload = {
+                "model": model_id,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0.4,
+                "max_tokens": 1800,
+            }
+            try:
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status == 200:
+                        choices = data.get("choices") or []
+                        if choices:
+                            text = ((choices[0].get("message") or {}).get("content") or "").strip()
+                            if text:
+                                return True, text
+                    msg = (data.get("error", {}) or {}).get("message", f"HTTP {resp.status}")
+                    last_err = f"Groq error ({model_id}): {msg}"
+            except Exception as exc:
+                last_err = f"Groq error ({model_id}): {exc}"
+    return False, last_err
 
 
 async def ai_complete(uid: int, prompt: str, system: str = "") -> tuple[bool, str]:
@@ -1960,6 +2122,53 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q.message,
             f"<b>{ego_font('Ban / Unban User')}</b>\n\nSend a Telegram User ID to toggle ban status, or use:\n<code>/ban ID</code>  •  <code>/unban ID</code>",
             InlineKeyboardMarkup([[InlineKeyboardButton(ego_font("Cancel"), callback_data="owner_panel")]]),
+        )
+
+    if data == "owner_ai_model":
+        if not is_owner_id(uid):
+            return
+        cur = get_preferred_model()
+        choices = [
+            ("auto", "Auto Smart (Latest)"),
+            ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+            ("gemini-3-flash-preview", "Gemini 3 Flash"),
+            ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+            ("llama-3.3-70b-versatile", "Groq Llama 3.3 70B"),
+        ]
+        rows = []
+        for mid, lbl in choices:
+            mark = "✓ " if cur == mid else ""
+            rows.append([btn(f"{mark}{lbl}", callback_data=f"set_aimodel:{mid}", style="primary" if cur == mid else None)])
+        rows.append([btn(ego_font("Back to Owner"), callback_data="owner_panel")])
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Select Ai Model')}</b>\n\nCurrent: <code>{esc(cur)}</code>\n"
+            "<i>Auto Smart picks the latest working model and auto-falls back on errors.</i>",
+            InlineKeyboardMarkup(rows),
+        )
+
+    if data.startswith("set_aimodel:"):
+        if not is_owner_id(uid):
+            return
+        chosen = data.split(":", 1)[1].strip()
+        set_setting("ai_model", chosen)
+        return await _send_or_edit(
+            q.message,
+            f"AI model set to <code>{esc(chosen)}</code>.\n\n" + owner_panel_text(),
+            owner_panel_kb(),
+        )
+
+    if data == "owner_set_logger":
+        if not is_owner_id(uid):
+            return
+        sess["awaiting"] = "owner_set_logger"
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Set Logger Chat ID')}</b>\n\n"
+            f"Current: <code>{get_logger_id() or 'OFF'}</code>\n\n"
+            "Send your Logger Group/Channel ID (e.g. <code>-1001234567890</code>), your own ID, or <code>off</code> to disable.\n"
+            "<i>Make sure the bot is added as admin in that group/channel.</i>",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="owner_panel", style="danger")]]),
         )
 
     if data == "owner_backup":
@@ -2494,6 +2703,19 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return await render_repo_dashboard(update.effective_message, uid, edit=False)
         return
 
+    if mode == "owner_set_logger" and is_owner_id(uid):
+        sess["awaiting"] = None
+        val = txt.strip().lower()
+        if val in ("off", "0", "none"):
+            set_setting("logger_id", "0")
+            return await update.effective_message.reply_text("Logger turned <b>OFF</b>.", parse_mode=ParseMode.HTML, reply_markup=owner_panel_kb())
+        try:
+            cid = int(val)
+        except ValueError:
+            return await update.effective_message.reply_text("Invalid Chat ID. Example: <code>-1001234567890</code>", parse_mode=ParseMode.HTML, reply_markup=owner_panel_kb())
+        set_setting("logger_id", str(cid))
+        return await update.effective_message.reply_text(f"Logger updated to <code>{cid}</code>.", parse_mode=ParseMode.HTML, reply_markup=owner_panel_kb())
+
     if mode == "owner_ban_toggle" and is_owner_id(uid):
         sess["awaiting"] = None
         if not txt.isdigit():
@@ -2914,7 +3136,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v6.1 Ultimate Online")
+        self.wfile.write(b"EGO-GITBOT v6.2 Logger Online")
 
     def log_message(self, format, *args):
         return
@@ -2936,25 +3158,13 @@ async def _post_init(application: Application):
         if OWNER_ID:
             from telegram import BotCommandScopeChat
             try:
-                await application.bot.set_my_commands(
-                    [
-                        BotCommand("start", "Open home menu"),
-                        BotCommand("owner", "Private Owner Suite"),
-                        BotCommand("broadcast", "Broadcast to all users"),
-                        BotCommand("users", "Recent users list"),
-                        BotCommand("ban", "Ban user by ID"),
-                        BotCommand("unban", "Unban user by ID"),
-                        BotCommand("maint", "Toggle maintenance"),
-                        BotCommand("backup", "Export DB backup"),
-                        BotCommand("ai", "AI Studio"),
-                        BotCommand("repos", "Browse repositories"),
-                    ],
-                    scope=BotCommandScopeChat(chat_id=OWNER_ID),
-                )
+                # Clear any cached owner-scoped Menu commands so admin commands stay 100% hidden from Menu
+                await application.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=OWNER_ID))
             except Exception:
                 pass
     except Exception as exc:
         log.warning("Could not set bot commands: %s", exc)
+    await log_bot_started(application.bot)
 
 
 def main():
@@ -2973,6 +3183,7 @@ def main():
     app.add_handler(CommandHandler("maint", cmd_maint))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CommandHandler("setlogger", cmd_setlogger))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("logout", cmd_logout))
     app.add_handler(CommandHandler("repos", cmd_repos))
@@ -2986,7 +3197,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v6.1 (Vertex+Studio AI + @EGOxNETWORKS) started! OWNER_ID=%s PORT=%s", OWNER_ID, PORT)
+    log.info("EGO-GITBOT v6.2 (Logger + Vertex/Studio AI) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

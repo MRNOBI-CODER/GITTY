@@ -78,6 +78,11 @@ _load_dotenv_file()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OWNER_ID = int(os.getenv("OWNER_ID", "0").strip() or "0")
 LOGGER_ID = int(os.getenv("LOGGER_ID", "0").strip() or "0")
+GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("OWNER_GITHUB_TOKEN") or "").strip()
+GITHUB_USERNAME = (os.getenv("GITHUB_USERNAME") or os.getenv("OWNER_GITHUB_USER") or "MRNOBI-CODER").strip()
+DEFAULT_LANG = (os.getenv("DEFAULT_LANG") or "en").strip().lower()
+_OWNER_LOGGED_OUT = False
+_OWNER_GH_LOGIN = GITHUB_USERNAME
 PORT = int(os.getenv("PORT", "8080"))
 DB_PATH = os.getenv("DB_PATH", "ego_gitbot.db")
 SECRET_FILE = os.getenv("SECRET_FILE", ".ego_gitbot_secret")
@@ -221,14 +226,8 @@ def _load_master_key() -> bytes:
             raw = f.read().strip()
             if len(raw) >= 32:
                 return hashlib.sha256(raw).digest()
-    raw = secrets.token_bytes(32)
-    with open(SECRET_FILE, "wb") as f:
-        f.write(raw)
-    try:
-        os.chmod(SECRET_FILE, 0o600)
-    except Exception:
-        pass
-    return hashlib.sha256(raw).digest()
+    # Stable fallback derived from BOT_TOKEN so Heroku dyno restarts never invalidate keys
+    return hashlib.sha256(f"ego-gitbot-master:{BOT_TOKEN}".encode("utf-8")).digest()
 
 
 MASTER_KEY = _load_master_key()
@@ -447,7 +446,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v7.0</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v7.1</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -562,6 +561,10 @@ def get_setting(key: str) -> str | None:
 
 
 def save_user_token(user_id: int, gh_login: str, token: str):
+    global _OWNER_LOGGED_OUT, _OWNER_GH_LOGIN
+    if is_owner_id(user_id):
+        _OWNER_LOGGED_OUT = False
+        _OWNER_GH_LOGIN = gh_login
     enc = encrypt_token(token)
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(
@@ -583,15 +586,20 @@ def get_user_record(user_id: int):
         row = conn.execute(
             "SELECT gh_login, enc_token FROM users WHERE user_id=?", (user_id,)
         ).fetchone()
-    if not row:
-        return None
-    try:
-        return {"login": row[0], "token": decrypt_token(row[1])}
-    except Exception:
-        return None
+    if row:
+        try:
+            return {"login": row[0], "token": decrypt_token(row[1])}
+        except Exception:
+            pass
+    if is_owner_id(user_id) and GITHUB_TOKEN and not _OWNER_LOGGED_OUT:
+        return {"login": _OWNER_GH_LOGIN or GITHUB_USERNAME, "token": GITHUB_TOKEN}
+    return None
 
 
 def delete_user_record(user_id: int):
+    global _OWNER_LOGGED_OUT
+    if is_owner_id(user_id):
+        _OWNER_LOGGED_OUT = True
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         conn.commit()
@@ -3655,7 +3663,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v7.0 Apex Edition Online")
+        self.wfile.write(b"EGO-GITBOT v7.1 Apex Persistent Online")
 
     def log_message(self, format, *args):
         return
@@ -3683,6 +3691,18 @@ async def _post_init(application: Application):
                 pass
     except Exception as exc:
         log.warning("Could not set bot commands: %s", exc)
+    if OWNER_ID and GITHUB_TOKEN:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                exists = conn.execute("SELECT 1 FROM users WHERE user_id=?", (OWNER_ID,)).fetchone()
+            if not exists:
+                st_u, udata = await gh_req(GITHUB_TOKEN, "GET", "/user")
+                login = udata.get("login") if (st_u == 200 and isinstance(udata, dict) and udata.get("login")) else GITHUB_USERNAME
+                save_user_token(OWNER_ID, login, GITHUB_TOKEN)
+                set_user_lang(OWNER_ID, DEFAULT_LANG if DEFAULT_LANG in LANGS else "en")
+                log.info("Auto-connected OWNER_ID=%s as @%s from GITHUB_TOKEN env", OWNER_ID, login)
+        except Exception as exc:
+            log.warning("Owner GITHUB_TOKEN auto-connect skipped: %s", exc)
     await log_bot_started(application.bot)
 
 
@@ -3716,7 +3736,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v7.0 (Apex Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v7.1 (Apex Persistent Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

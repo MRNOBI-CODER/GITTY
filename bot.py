@@ -16,8 +16,10 @@ Clean, minimal UX (zero clutter):
 - Built-in lightweight HTTP health server for Render / Koyeb free tier.
 """
 
+import ast
 import asyncio
 import inspect
+import json
 import base64
 import time
 import hashlib
@@ -444,7 +446,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v6.4</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v6.5</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -1184,6 +1186,145 @@ async def show_upload_prompt(msg_target, uid: int, is_new_repo: bool = False, ed
         "All pending files commit in <b>1 atomic commit</b>."
     )
     await _send_or_edit(msg_target, text, InlineKeyboardMarkup(rows), edit)
+
+
+# ---------------------------------------------------------------------------
+# Smart Safety & Confirm Guard (v6.5)
+# ---------------------------------------------------------------------------
+_TEXT_CODE_EXTS = {
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".html", ".htm", ".css",
+    ".scss", ".md", ".txt", ".yml", ".yaml", ".toml", ".sh", ".bash",
+    ".env", ".cfg", ".ini", ".xml", ".sql", ".java", ".c", ".cpp", ".h",
+    ".go", ".rs", ".rb", ".php", ".dockerfile",
+}
+_SENSITIVE_FILES = {
+    ".env", ".env.local", ".env.prod", ".env.production", ".env.development",
+    "id_rsa", "id_ed25519", ".ego_gitbot_secret", "secrets.json", "credentials.json",
+}
+_SENSITIVE_EXTS = {".db", ".sqlite", ".sqlite3", ".pem", ".key", ".p12", ".pfx"}
+_SECRET_PATTERNS = [
+    ("GitHub Token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("Google/Gemini Key", re.compile(r"\b(?:AIza[0-9A-Za-z_-]{30,}|AQ\.[A-Za-z0-9_-]{30,})\b")),
+    ("Groq Key", re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b")),
+    ("Telegram Bot Token", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b")),
+]
+
+
+def fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{round(n / 1024, 1)} KB"
+    return f"{round(n / (1024 * 1024), 2)} MB"
+
+
+def analyze_file_safety(target_path: str, raw_bytes: bytes, uploaded_name: str | None = None) -> list[str]:
+    """Run smart pre-commit checks: filename/ext mismatch, binary-in-text, syntax, secrets."""
+    warnings: list[str] = []
+    target_base = target_path.rsplit("/", 1)[-1]
+    _, target_ext = os.path.splitext(target_base.lower())
+
+    # 1. Filename / extension mismatch when replacing a specific file
+    if uploaded_name:
+        up_clean = clean_filename(uploaded_name)
+        _, up_ext = os.path.splitext(up_clean.lower())
+        if target_ext and up_ext and target_ext != up_ext:
+            warnings.append(
+                f"⚠️ <b>Wrong file type:</b> target is <code>{esc(target_base)}</code>, "
+                f"but uploaded <code>{esc(up_clean)}</code>"
+            )
+        elif up_clean.lower() != target_base.lower():
+            warnings.append(
+                f"⚠️ <b>Filename mismatch:</b> replacing <code>{esc(target_base)}</code> "
+                f"with <code>{esc(up_clean)}</code>"
+            )
+
+    # 2. Empty file or binary data uploaded into a text/code file
+    if len(raw_bytes) == 0:
+        warnings.append(f"⚠️ <b>Empty file:</b> <code>{esc(target_base)}</code> is 0 B")
+        return warnings
+
+    is_binary = b"\x00" in raw_bytes[:512]
+    if is_binary and target_ext in _TEXT_CODE_EXTS:
+        warnings.append(
+            f"⚠️ <b>Binary data detected:</b> uploaded file doesn't look like valid <code>{esc(target_ext)}</code> text"
+        )
+
+    # 3. Sensitive file check (.env, .db, .pem, .key, etc.)
+    tlow = target_base.lower()
+    if (tlow in _SENSITIVE_FILES or target_ext in _SENSITIVE_EXTS) and not any(
+        k in tlow for k in ("example", "sample", "template")
+    ):
+        warnings.append(
+            f"🔐 <b>Sensitive file:</b> <code>{esc(target_base)}</code> — avoid pushing private secrets/DBs"
+        )
+
+    # 4. Syntax & Secret scans for text files
+    if not is_binary and len(raw_bytes) <= 350_000:
+        text = raw_bytes.decode("utf-8", errors="replace")
+        if target_ext == ".py":
+            try:
+                ast.parse(text)
+            except SyntaxError as e:
+                ln = e.lineno or "?"
+                msg = (e.msg or "syntax error")[:75]
+                warnings.append(f"⚠️ <b>Python syntax error</b> (line {ln}): <code>{esc(msg)}</code>")
+        elif target_ext == ".json":
+            try:
+                json.loads(text)
+            except Exception as e:
+                warnings.append(f"⚠️ <b>Invalid JSON:</b> <code>{esc(str(e)[:75])}</code>")
+
+        if not any(k in tlow for k in ("example", "sample", "template")):
+            hits = [label for label, pat in _SECRET_PATTERNS if pat.search(text)]
+            if hits:
+                warnings.append(
+                    f"🔐 <b>Possible secret leak:</b> {', '.join(hits)} in <code>{esc(target_base)}</code>"
+                )
+
+    return warnings
+
+
+def build_confirm_edit_card(
+    sess: dict,
+    target_path: str,
+    raw_bytes: bytes,
+    action: str = "Replace",
+    old_size: int | None = None,
+    uploaded_name: str | None = None,
+    warnings: list[str] | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    warnings = warnings or []
+    head_icon = "⚠️" if warnings else "✓"
+    title = ego_font("Confirm File Change")
+    lines = [
+        f"<b>{ego_font('Repo')}:</b> <code>{esc(sess.get('repo') or '')}</code> (<code>{esc(sess.get('branch') or 'main')}</code>)",
+        f"<b>{ego_font('Target')}:</b> <code>{esc(target_path)}</code>",
+    ]
+    if uploaded_name:
+        lines.append(f"<b>{ego_font('Uploaded')}:</b> <code>{esc(uploaded_name)}</code>")
+    if old_size is not None:
+        lines.append(f"<b>{ego_font('Size')}:</b> <code>{fmt_size(old_size)}</code> → <code>{fmt_size(len(raw_bytes))}</code>")
+    else:
+        lines.append(f"<b>{ego_font('Size')}:</b> <code>{fmt_size(len(raw_bytes))}</code>")
+
+    if warnings:
+        lines.append("")
+        lines.extend(warnings[:5])
+    else:
+        lines.append("")
+        lines.append("✓ <i>Safety check passed — ready to commit.</i>")
+
+    body = "\n".join(lines)
+    confirm_lbl = "Confirm Anyway" if warnings else f"Confirm {action}"
+    text = f"<b>{head_icon} {title}</b>\n\n<blockquote>{body}</blockquote>"
+    kb = InlineKeyboardMarkup([
+        [
+            btn(f"✓ {ego_font(confirm_lbl)}", callback_data="confirm_edit", style="success"),
+            btn(f"✕ {ego_font('Cancel')}", callback_data="cancel_edit", style="danger"),
+        ]
+    ])
+    return text, kb
 
 
 # ---------------------------------------------------------------------------
@@ -2404,14 +2545,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 preview = "\n".join(f"• <code>{esc(f['path'])}</code>" for f in sess["pending_files"][:6])
                 if total_p > 6:
                     preview += f"\n<i>...and {total_p - 6} more</i>"
+                q_warnings: list[str] = []
+                for pf in sess["pending_files"]:
+                    for w in analyze_file_safety(pf["path"], pf["bytes"]):
+                        if w not in q_warnings:
+                            q_warnings.append(w)
+                warn_block = ("\n\n" + "\n".join(q_warnings[:5])) if q_warnings else ""
+                done_lbl = f"Confirm Anyway ({total_p})" if q_warnings else f"Confirm Upload ({total_p})"
                 kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"Done — upload ({total_p})", callback_data="upload_done")],
-                    [InlineKeyboardButton("Cancel", callback_data="upload_cancel")],
+                    [btn(f"✓ {ego_font(done_lbl)}", callback_data="upload_done", style="success")],
+                    [btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")],
+                    [btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")],
                 ])
+                head_icon = "⚠️" if q_warnings else "✓"
                 return await _send_or_edit(
                     q.message,
-                    f"<b>Target:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n\n"
-                    f"{preview}\n\nSend more files or tap <b>Done</b>.",
+                    f"<b>{head_icon} {ego_font('Confirm Upload')}</b>\n\n"
+                    f"<blockquote><b>{ego_font('Target')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n"
+                    f"{preview}{warn_block}</blockquote>\nTap <b>Confirm</b> to commit.",
                     kb,
                 )
             return await render_repo_dashboard(q.message, uid, edit=True)
@@ -2573,6 +2724,38 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Send the complete new content as a text message, or upload a replacement file.",
             InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="browse:", style="danger")]]),
         )
+
+    if data == "confirm_edit":
+        staged = sess["temp"].pop("staged_edit", None)
+        sess["temp"].pop("edit_target", None)
+        sess["awaiting"] = None
+        if not staged or not sess.get("repo"):
+            return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
+        fpath = staged["path"]
+        action = staged.get("action", "Update")
+        await _send_or_edit(q.message, f"Committing <code>{esc(fpath)}</code>...", None)
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"],
+            [{"path": fpath, "bytes": staged["bytes"]}],
+            commit_msg(sess, f"{action} {fpath}"),
+        )
+        done_word = {"Replace": "Replaced", "Create": "Created"}.get(action, "Updated")
+        await q.message.reply_text(
+            f"<b>{done_word + ':' if ok else 'Error:'}</b> {esc(info)}",
+            parse_mode=ParseMode.HTML,
+        )
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=False)
+
+    if data == "cancel_edit":
+        sess["temp"].pop("staged_edit", None)
+        sess["temp"].pop("edit_target", None)
+        sess["awaiting"] = None
+        await _send_or_edit(
+            q.message,
+            f"✕ <b>{ego_font('Cancelled')}</b> — no changes were pushed.",
+            None,
+        )
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=False)
 
     if data.startswith("ai_bugs:"):
         idx = int(data.split(":")[1])
@@ -2965,20 +3148,28 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if mode == "edit_file_content":
-        sess["awaiting"] = None
-        target = sess["temp"].pop("edit_target", None)
+        target = sess["temp"].get("edit_target")
         if not target or not sess.get("repo"):
+            sess["awaiting"] = None
             return await render_repo_dashboard(update.effective_message, uid, edit=False)
-        ok, info = await commit_files_atomic(
-            rec["token"], sess["repo"], sess["branch"],
-            [{"path": target["path"], "bytes": (update.effective_message.text or "").encode("utf-8")}],
-            commit_msg(sess, f"Update {target['path']}"),
+        raw = (update.effective_message.text or "").encode("utf-8")
+        warnings = analyze_file_safety(target["path"], raw)
+        sess["temp"]["staged_edit"] = {
+            "path": target["path"],
+            "bytes": raw,
+            "action": "Update",
+            "old_size": int(target.get("size") or 0),
+        }
+        sess["awaiting"] = "confirm_edit"
+        card_text, card_kb = build_confirm_edit_card(
+            sess, target["path"], raw,
+            action="Update",
+            old_size=int(target.get("size") or 0),
+            warnings=warnings,
         )
-        await update.effective_message.reply_text(
-            f"<b>{'Updated:' if ok else 'Error:'}</b> {esc(info)}",
-            parse_mode=ParseMode.HTML,
+        return await update.effective_message.reply_text(
+            card_text, parse_mode=ParseMode.HTML, reply_markup=card_kb
         )
-        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
 
     if mode == "edit_gh_bio":
         sess["awaiting"] = None
@@ -3048,14 +3239,24 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if mode == "new_file_body":
         fpath = sess["temp"].pop("new_file_path", "note.txt")
-        sess["awaiting"] = None
-        ok, info = await commit_files_atomic(
-            rec["token"], sess["repo"], sess["branch"],
-            [{"path": fpath, "bytes": txt.encode("utf-8")}],
-            commit_msg(sess, f"Create {fpath}"),
+        raw = (update.effective_message.text or "").encode("utf-8")
+        warnings = analyze_file_safety(fpath, raw)
+        sess["temp"]["staged_edit"] = {
+            "path": fpath,
+            "bytes": raw,
+            "action": "Create",
+            "old_size": None,
+        }
+        sess["awaiting"] = "confirm_edit"
+        card_text, card_kb = build_confirm_edit_card(
+            sess, fpath, raw,
+            action="Create",
+            old_size=None,
+            warnings=warnings,
         )
-        await update.effective_message.reply_text(("Done: " if ok else "Error: ") + esc(info), parse_mode=ParseMode.HTML)
-        return await render_repo_dashboard(update.effective_message, uid, edit=False)
+        return await update.effective_message.reply_text(
+            card_text, parse_mode=ParseMode.HTML, reply_markup=card_kb
+        )
 
     if mode == "rename_file":
         e = sess["temp"].pop("rename_target", None)
@@ -3186,20 +3387,28 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not doc:
         return
     if sess.get("awaiting") == "edit_file_content" and sess["temp"].get("edit_target") and sess.get("repo"):
-        target = sess["temp"].pop("edit_target")
-        sess["awaiting"] = None
+        target = sess["temp"].get("edit_target")
+        orig_up = doc.file_name or "file.bin"
         tg_file = await doc.get_file()
         raw = bytes(await tg_file.download_as_bytearray())
-        ok, info = await commit_files_atomic(
-            rec["token"], sess["repo"], sess["branch"],
-            [{"path": target["path"], "bytes": raw}],
-            commit_msg(sess, f"Replace {target['path']}"),
+        warnings = analyze_file_safety(target["path"], raw, uploaded_name=orig_up)
+        sess["temp"]["staged_edit"] = {
+            "path": target["path"],
+            "bytes": raw,
+            "action": "Replace",
+            "old_size": int(target.get("size") or 0),
+        }
+        sess["awaiting"] = "confirm_edit"
+        card_text, card_kb = build_confirm_edit_card(
+            sess, target["path"], raw,
+            action="Replace",
+            old_size=int(target.get("size") or 0),
+            uploaded_name=orig_up,
+            warnings=warnings,
         )
-        await update.effective_message.reply_text(
-            f"<b>{'Replaced:' if ok else 'Error:'}</b> {esc(info)}",
-            parse_mode=ParseMode.HTML,
+        return await update.effective_message.reply_text(
+            card_text, parse_mode=ParseMode.HTML, reply_markup=card_kb
         )
-        return await show_folder(update.effective_message, uid, sess.get("path", ""), edit=False)
     orig_name = doc.file_name or "file.bin"
     cleaned = clean_filename(orig_name)
     prefix = (update.effective_message.caption or sess.get("path") or "").strip().strip("/")
@@ -3260,21 +3469,41 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=InlineKeyboardMarkup(kb_rows),
         )
 
+    q_warnings: list[str] = []
+    for pf in sess["pending_files"]:
+        for w in analyze_file_safety(pf["path"], pf["bytes"]):
+            if w not in q_warnings:
+                q_warnings.append(w)
+
     is_new_repo = bool(sess["temp"].get("create_repo_after"))
-    done_lbl = "Done — create repo" if is_new_repo else f"Done — upload ({total_p})"
+    if is_new_repo:
+        done_lbl = "Confirm — Create Repo"
+    elif q_warnings:
+        done_lbl = f"Confirm Anyway ({total_p})"
+    else:
+        done_lbl = f"Confirm Upload ({total_p})"
+
     target_lbl = (
-        f"New repo: <code>{esc(sess['temp'].get('new_repo_name', ''))}</code>"
+        f"<b>{ego_font('New Repo')}:</b> <code>{esc(sess['temp'].get('new_repo_name', ''))}</code>"
         if is_new_repo
-        else f"Target: <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)"
+        else f"<b>{ego_font('Target')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)"
     )
-    kb_btns = [[btn(ego_font(done_lbl), callback_data="upload_done", style="success")]]
+    warn_block = ""
+    if q_warnings:
+        warn_block = "\n\n" + "\n".join(q_warnings[:5])
+        if len(q_warnings) > 5:
+            warn_block += f"\n<i>...and {len(q_warnings) - 5} more warning(s)</i>"
+
+    kb_btns = [[btn(f"✓ {ego_font(done_lbl)}", callback_data="upload_done", style="success")]]
     if not is_new_repo:
         kb_btns.append([btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")])
-    kb_btns.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
+    kb_btns.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
     kb = InlineKeyboardMarkup(kb_btns)
+    head_icon = "⚠️" if q_warnings else "↑"
     await update.effective_message.reply_text(
-        f"<b>+{added} file(s) • {total_p} pending</b>{stripped_note}\n{target_lbl}\n{preview}\n\n"
-        "Send more files or tap <b>Done</b>.",
+        f"<b>{head_icon} {ego_font('Upload Queue')}</b>  •  <code>+{added} • {total_p} pending</code>{stripped_note}\n\n"
+        f"<blockquote>{target_lbl}\n{preview}{warn_block}</blockquote>\n"
+        "Send more files or tap <b>Confirm</b>.",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
     )
@@ -3288,7 +3517,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v6.4 Final Luxury Online")
+        self.wfile.write(b"EGO-GITBOT v6.5 Smart Guard Online")
 
     def log_message(self, format, *args):
         return
@@ -3349,7 +3578,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v6.4 (Final Luxury Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v6.5 (Smart Guard Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

@@ -1282,7 +1282,7 @@ async def render_folder_page(msg_target, uid: int, page: int = 0, edit: bool = T
     bottom = []
     if folder_path:
         parent = "/".join(folder_path.split("/")[:-1])
-        bottom.append(btn(f"↑ {ego_font('Up')}", callback_data=f"bparent:{parent}"))
+        bottom.append(btn(f"← {ego_font('Back')}", callback_data=f"bparent:{parent}"))
     bottom.append(btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary"))
     kb.append(bottom)
 

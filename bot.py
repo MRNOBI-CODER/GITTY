@@ -444,7 +444,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v6.2</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v6.4</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -774,22 +774,26 @@ def commit_msg(sess: dict, msg: str) -> str:
 # ---------------------------------------------------------------------------
 def lang_picker_text() -> str:
     return (
-        "Choose your language\n"
-        "अपनी भाषा चुनें\n"
-        "Apni language choose karo\n"
-        "Выберите язык"
+        f"<b>𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ  •  {ego_font('Select Language')}</b>\n\n"
+        "<blockquote>"
+        f"▸ {ego_font('Choose your language')}\n"
+        "▸ अपनी भाषा चुनें\n"
+        f"▸ {ego_font('Apni language choose karo')}\n"
+        "▸ Выберите язык"
+        "</blockquote>\n\n"
+        "<b>© 2026 𝐄ɢᴏ 𝐍ᴇᴛᴡᴏʀᴋs</b>"
     )
 
 
 def lang_picker_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("English", callback_data="setlang:en"),
-            InlineKeyboardButton("हिन्दी", callback_data="setlang:hi"),
+            btn(ego_font("English"), callback_data="setlang:en", style="primary"),
+            btn("हिन्दी", callback_data="setlang:hi"),
         ],
         [
-            InlineKeyboardButton("Hinglish", callback_data="setlang:hinglish"),
-            InlineKeyboardButton("Русский", callback_data="setlang:ru"),
+            btn(ego_font("Hinglish"), callback_data="setlang:hinglish", style="success"),
+            btn("Русский", callback_data="setlang:ru"),
         ],
     ])
 
@@ -994,11 +998,13 @@ async def render_repo_dashboard(msg_target, uid: int, edit: bool = True):
     html_url = r.get("html_url", f"https://github.com/{sess['repo']}")
 
     text = (
-        f"<b>{esc(r.get('full_name', sess['repo']))}</b>\n"
-        f"{desc}\n\n"
-        f"{vis}  •  ★ {stars}  •  Forks {forks}  •  Issues {issues}\n"
-        f"Branch: <code>{esc(sess['branch'])}</code>\n"
-        f"Updated: <code>{updated}</code>"
+        f"<b>◈ {esc(r.get('full_name', sess['repo']))}</b>\n\n"
+        f"<blockquote>"
+        f"<i>{desc}</i>\n"
+        f"{ego_font(vis)}  •  ★ {stars}  •  {ego_font('Forks')} {forks}  •  {ego_font('Issues')} {issues}\n"
+        f"{ego_font('Branch')}: <code>{esc(sess['branch'])}</code>\n"
+        f"{ego_font('Updated')}: <code>{updated}</code>"
+        f"</blockquote>"
     )
     kb = InlineKeyboardMarkup([
         [
@@ -1069,19 +1075,65 @@ async def show_repos(msg_target, uid: int, page: int = 0, edit: bool = True):
     if nav:
         kb.append(nav)
     kb.append([
-        InlineKeyboardButton("Search", callback_data="repo_search"),
-        InlineKeyboardButton("New Repo", callback_data="new_repo"),
-        InlineKeyboardButton("Home", callback_data="home"),
+        btn(ego_font("Search"), callback_data="repo_search", style="primary"),
+        btn(ego_font("New Repo"), callback_data="new_repo", style="success"),
+        btn(ego_font("Home"), callback_data="home"),
     ])
     await _send_or_edit(
         msg_target,
-        f"<b>Repositories</b> ({len(data)}) — Page {page+1}",
+        f"<b>◈ {ego_font('Your Repositories')}</b>  •  <code>{len(data)}</code>  (<code>Page {page+1}</code>)",
         InlineKeyboardMarkup(kb),
         edit,
     )
 
 
-async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = True):
+async def render_folder_page(msg_target, uid: int, page: int = 0, edit: bool = True):
+    sess = get_sess(uid)
+    entries = sess.get("cached_entries") or []
+    folder_path = sess.get("path", "")
+    per_page = 8
+    total = len(entries)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    sess["folder_page"] = page
+
+    start = page * per_page
+    chunk = entries[start:start + per_page]
+    kb = []
+    for idx, e in enumerate(chunk, start=start):
+        prefix = "📁 " if e.get("type") == "dir" else "📄 "
+        kb.append([InlineKeyboardButton(f"{prefix}{e['name']}", callback_data=f"entry:{idx}")])
+
+    pager = []
+    if page > 0:
+        pager.append(btn("‹ Prev", callback_data=f"fpage:{page - 1}"))
+    if page + 1 < total_pages:
+        pager.append(btn("Next ›", callback_data=f"fpage:{page + 1}"))
+    if pager:
+        kb.append(pager)
+
+    kb.append([
+        btn(f"↑ {ego_font('Upload Here')}", callback_data="upload_mode", style="success"),
+        btn(ego_font("New File"), callback_data="new_file"),
+    ])
+    bottom = []
+    if folder_path:
+        parent = "/".join(folder_path.split("/")[:-1])
+        bottom.append(btn(f"↑ {ego_font('Up')}", callback_data=f"bparent:{parent}"))
+    bottom.append(btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary"))
+    kb.append(bottom)
+
+    await _send_or_edit(
+        msg_target,
+        f"<b>◈ {esc(sess['repo'])}</b>\n"
+        f"<blockquote>{ego_font('Branch')}: <code>{esc(sess['branch'])}</code>  •  {ego_font('Path')}: <code>/{esc(folder_path)}</code>\n"
+        f"{ego_font('Page')}: <code>{page + 1}/{total_pages}</code>  •  <code>{total}</code> {ego_font('items')}</blockquote>",
+        InlineKeyboardMarkup(kb),
+        edit,
+    )
+
+
+async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = True, page: int = 0):
     rec = get_user_record(uid)
     sess = get_sess(uid)
     folder_path = folder_path.strip("/")
@@ -1093,8 +1145,8 @@ async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = 
     if st == 404:
         sess["cached_entries"] = []
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Upload", callback_data="upload_mode"), InlineKeyboardButton("New file", callback_data="new_file")],
-            [InlineKeyboardButton("Dashboard", callback_data="repo_dash")],
+            [btn(f"↑ {ego_font('Upload Here')}", callback_data="upload_mode", style="success"), btn(ego_font("New File"), callback_data="new_file")],
+            [btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary")],
         ])
         return await _send_or_edit(
             msg_target,
@@ -1105,32 +1157,13 @@ async def show_folder(msg_target, uid: int, folder_path: str = "", edit: bool = 
         return await _send_or_edit(
             msg_target,
             f"Could not browse (HTTP {st}): {esc(data.get('message', ''))}",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]),
+            InlineKeyboardMarkup([[btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary")]]),
             edit,
         )
 
     entries = sorted(data, key=lambda e: (0 if e.get("type") == "dir" else 1, e.get("name", "").lower()))
     sess["cached_entries"] = entries
-    kb = []
-    for idx, e in enumerate(entries[:24]):
-        prefix = "📁 " if e.get("type") == "dir" else "📄 "
-        kb.append([InlineKeyboardButton(f"{prefix}{e['name']}", callback_data=f"entry:{idx}")])
-    nav = []
-    if folder_path:
-        parent = "/".join(folder_path.split("/")[:-1])
-        nav.append(InlineKeyboardButton("↑ Up", callback_data=f"bparent:{parent}"))
-    nav.append(InlineKeyboardButton("Upload", callback_data="upload_mode"))
-    kb.append(nav)
-    kb.append([
-        InlineKeyboardButton("New file", callback_data="new_file"),
-        InlineKeyboardButton("Dashboard", callback_data="repo_dash"),
-    ])
-    await _send_or_edit(
-        msg_target,
-        f"<b>{esc(sess['repo'])}</b> (<code>{esc(sess['branch'])}</code>)\nPath: <code>/{esc(folder_path)}</code>",
-        InlineKeyboardMarkup(kb),
-        edit,
-    )
+    await render_folder_page(msg_target, uid, page=page, edit=edit)
 
 
 async def show_upload_prompt(msg_target, uid: int, is_new_repo: bool = False, edit: bool = True):
@@ -1141,13 +1174,13 @@ async def show_upload_prompt(msg_target, uid: int, is_new_repo: bool = False, ed
     done_label = "Done — create repo" if is_new_repo else f"Done — upload ({n})"
     rows = []
     if n > 0 or is_new_repo:
-        rows.append([InlineKeyboardButton(done_label, callback_data="upload_done")])
-    rows.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+        rows.append([btn(ego_font(done_label), callback_data="upload_done", style="success")])
+    rows.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
     text = (
-        f"<b>Upload Queue</b> — <code>+{n} pending</code>\n\n"
-        "Send one or more files, or a <b>.zip</b> archive.\n"
+        f"<b>↑ {ego_font('Upload Queue')}</b>  •  <code>+{n} pending</code>\n\n"
+        "<blockquote>Send one or more files, or a <b>.zip</b> archive.\n"
         "Caption = optional folder path (e.g. <code>api</code>).\n"
-        "Phone duplicates like <code>index (1).html</code> are cleaned automatically.\n"
+        "Phone duplicates like <code>index (1).html</code> are cleaned automatically.</blockquote>\n"
         "All pending files commit in <b>1 atomic commit</b>."
     )
     await _send_or_edit(msg_target, text, InlineKeyboardMarkup(rows), edit)
@@ -1218,6 +1251,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not get_user_lang(uid):
         return await update.effective_message.reply_text(
             lang_picker_text(),
+            parse_mode=ParseMode.HTML,
             reply_markup=lang_picker_kb(),
         )
     await send_home_screen(update.effective_message, uid, edit=False)
@@ -2416,7 +2450,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await render_repo_dashboard(q.message, uid, edit=True)
 
     if data == "browse:":
-        return await show_folder(q.message, uid, sess.get("path", ""), edit=True)
+        return await show_folder(q.message, uid, sess.get("path", ""), edit=True, page=sess.get("folder_page", 0))
+
+    if data.startswith("fpage:"):
+        pg = int(data.split(":", 1)[1])
+        return await render_folder_page(q.message, uid, page=pg, edit=True)
 
     if data.startswith("bparent:"):
         return await show_folder(q.message, uid, data.split(":", 1)[1], edit=True)
@@ -2425,8 +2463,28 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sess["awaiting"] = "new_repo_name"
         return await _send_or_edit(
             q.message,
-            "<b>Create Repository</b>\n\nSend repo name (add <code>public</code> for public, default is private).\nExample: <code>my-app</code>",
-            InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="home")]]),
+            f"<b>{ego_font('New Repository')}</b>\n\nSend the repository name (e.g. <code>my-app</code>):",
+            InlineKeyboardMarkup([[btn(ego_font("Cancel"), callback_data="home", style="danger")]]),
+        )
+
+    if data in ("newrepo_vis:private", "newrepo_vis:public"):
+        rname = sess["temp"].get("new_repo_name")
+        if not rname:
+            return await send_home_screen(q.message, uid, edit=True)
+        is_priv = data.endswith(":private")
+        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv, "create_repo_after": True}
+        sess["pending_files"] = []
+        sess["awaiting"] = "upload_queue"
+        vis_lbl = "Private" if is_priv else "Public"
+        kb = InlineKeyboardMarkup([
+            [btn(ego_font("Create Empty Repo"), callback_data="upload_done", style="success")],
+            [btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")],
+        ])
+        return await _send_or_edit(
+            q.message,
+            f"<b>{ego_font('Ready')}:</b> <code>{esc(rname)}</code> (<code>{vis_lbl}</code>)\n\n"
+            "Send files or a <b>.zip</b> now to include them, or tap <b>Create Empty Repo</b>:",
+            kb,
         )
 
     if data == "upload_mode":
@@ -2966,17 +3024,19 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if mode == "new_repo_name":
         parts = txt.split()
         rname = re.sub(r"[^A-Za-z0-9._-]", "-", parts[0]).strip("-")
-        is_priv = not (len(parts) > 1 and parts[1].lower() == "public")
-        sess["temp"] = {"new_repo_name": rname, "new_repo_private": is_priv, "create_repo_after": True}
-        sess["pending_files"] = []
-        sess["awaiting"] = "upload_queue"
+        if not rname:
+            return await update.effective_message.reply_text("Send a valid repository name (e.g. <code>my-app</code>).", parse_mode=ParseMode.HTML)
+        sess["temp"] = {"new_repo_name": rname}
+        sess["awaiting"] = None
         kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("Create empty repo", callback_data="upload_done")],
-            [InlineKeyboardButton("Cancel", callback_data="upload_cancel")],
+            [
+                btn(f"🔒 {ego_font('Private')}", callback_data="newrepo_vis:private", style="primary"),
+                btn(f"🌐 {ego_font('Public')}", callback_data="newrepo_vis:public", style="success"),
+            ],
+            [btn(ego_font("Cancel"), callback_data="home", style="danger")],
         ])
         return await update.effective_message.reply_text(
-            f"Ready to create <code>{esc(rname)}</code> ({'Private' if is_priv else 'Public'}).\n\n"
-            "Send files or a <b>.zip</b> now to include them, or tap <b>Create empty repo</b>:",
+            f"<b>{ego_font('Choose Visibility')}</b>  •  <code>{esc(rname)}</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=kb,
         )
@@ -3192,7 +3252,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for idx, r in enumerate(repos[:5]):
             tag = "🔒" if r.get("private") else "🌐"
             kb_rows.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"qpick:{idx}")])
-        kb_rows.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+        kb_rows.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
         return await update.effective_message.reply_text(
             f"<b>+{added} file(s) queued • {total_p} pending</b>{stripped_note}\n{preview}\n\n"
             "Pick a repository to upload to:",
@@ -3207,10 +3267,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if is_new_repo
         else f"Target: <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)"
     )
-    kb_btns = [[InlineKeyboardButton(done_lbl, callback_data="upload_done")]]
+    kb_btns = [[btn(ego_font(done_lbl), callback_data="upload_done", style="success")]]
     if not is_new_repo:
-        kb_btns.append([InlineKeyboardButton("AI Commit & Upload", callback_data="upload_ai_done")])
-    kb_btns.append([InlineKeyboardButton("Cancel", callback_data="upload_cancel")])
+        kb_btns.append([btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")])
+    kb_btns.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
     kb = InlineKeyboardMarkup(kb_btns)
     await update.effective_message.reply_text(
         f"<b>+{added} file(s) • {total_p} pending</b>{stripped_note}\n{target_lbl}\n{preview}\n\n"
@@ -3228,7 +3288,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v6.2 Logger Online")
+        self.wfile.write(b"EGO-GITBOT v6.4 Final Luxury Online")
 
     def log_message(self, format, *args):
         return
@@ -3289,7 +3349,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v6.2 (Logger + Vertex/Studio AI) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v6.4 (Final Luxury Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

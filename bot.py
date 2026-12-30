@@ -18,6 +18,7 @@ Clean, minimal UX (zero clutter):
 
 import ast
 import asyncio
+import difflib
 import inspect
 import json
 import base64
@@ -446,7 +447,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v6.5</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v7.0</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -1285,6 +1286,38 @@ def analyze_file_safety(target_path: str, raw_bytes: bytes, uploaded_name: str |
     return warnings
 
 
+def compute_diff_summary(old_bytes: bytes | None, new_bytes: bytes) -> str:
+    """Return a concise +added / -removed line summary between old and new file versions."""
+    if old_bytes is None:
+        return ""
+    if old_bytes == new_bytes:
+        return "ℹ️ <i>No changes — file is identical to current version.</i>"
+    if b"\x00" in old_bytes[:512] or b"\x00" in new_bytes[:512]:
+        return "📦 <i>Binary file updated.</i>"
+    old_lines = old_bytes.decode("utf-8", errors="replace").splitlines()
+    new_lines = new_bytes.decode("utf-8", errors="replace").splitlines()
+    added = 0
+    removed = 0
+    for line in difflib.unified_diff(old_lines, new_lines, n=0):
+        if line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return f"📊 <b>{ego_font('Diff')}:</b> <code>+{added}</code> / <code>-{removed}</code> lines"
+
+
+async def fetch_current_file_bytes(token: str, repo: str, branch: str, fpath: str, max_size: int = 450_000) -> bytes | None:
+    try:
+        st_f, fd = await gh_req(token, "GET", f"/repos/{repo}/contents/{fpath}", params={"ref": branch})
+        if st_f == 200 and isinstance(fd, dict) and fd.get("content") and int(fd.get("size") or 0) <= max_size:
+            return base64.b64decode(fd["content"])
+    except Exception:
+        pass
+    return None
+
+
 def build_confirm_edit_card(
     sess: dict,
     target_path: str,
@@ -1293,6 +1326,7 @@ def build_confirm_edit_card(
     old_size: int | None = None,
     uploaded_name: str | None = None,
     warnings: list[str] | None = None,
+    diff_line: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
     warnings = warnings or []
     head_icon = "⚠️" if warnings else "✓"
@@ -1307,6 +1341,8 @@ def build_confirm_edit_card(
         lines.append(f"<b>{ego_font('Size')}:</b> <code>{fmt_size(old_size)}</code> → <code>{fmt_size(len(raw_bytes))}</code>")
     else:
         lines.append(f"<b>{ego_font('Size')}:</b> <code>{fmt_size(len(raw_bytes))}</code>")
+    if diff_line:
+        lines.append(diff_line)
 
     if warnings:
         lines.append("")
@@ -1330,7 +1366,7 @@ def build_confirm_edit_card(
 # ---------------------------------------------------------------------------
 # Git Tree Bulk Atomic Commit
 # ---------------------------------------------------------------------------
-async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str) -> tuple[bool, str]:
+async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str, sess: dict | None = None) -> tuple[bool, str]:
     st_ref, ref_data = await gh_req(token, "GET", f"/repos/{repo}/git/ref/heads/{branch}")
     if st_ref != 200:
         return False, f"Branch ref failed (HTTP {st_ref})"
@@ -1367,6 +1403,14 @@ async def commit_files_atomic(token: str, repo: str, branch: str, files: list[di
     )
     if st_u != 200:
         return False, f"Ref update failed (HTTP {st_u}): {u_data.get('message', '')}"
+    if sess is not None:
+        sess["last_commit"] = {
+            "repo": repo,
+            "branch": branch,
+            "prev_sha": head_sha,
+            "new_sha": cm_data["sha"],
+            "msg": message,
+        }
     return True, f"Pushed {len(files)} file(s) in 1 commit ({cm_data['sha'][:7]})"
 
 
@@ -2273,9 +2317,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_or_edit(q.message, f"Committing <b>{len(files)} file(s)</b>\nMessage: <code>{esc(ai_msg)}</code>", None)
         ok, info = await commit_files_atomic(
             rec["token"], sess["repo"], sess["branch"], files,
-            commit_msg(sess, ai_msg),
+            commit_msg(sess, ai_msg), sess=sess,
         )
-        await q.message.reply_text(f"<b>{'Done:' if ok else 'GitHub error:'}</b> {esc(info)}", parse_mode=ParseMode.HTML)
+        undo_kb = InlineKeyboardMarkup([[btn(f"↩ {ego_font('Undo Last Commit')}", callback_data="undo_ask", style="danger")]]) if ok else None
+        await q.message.reply_text(f"<b>{'Done:' if ok else 'GitHub error:'}</b> {esc(info)}", parse_mode=ParseMode.HTML, reply_markup=undo_kb)
         return await render_repo_dashboard(q.message, uid, edit=False)
 
     if data == "owner_toggle_maint":
@@ -2677,10 +2722,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_or_edit(q.message, f"Committing <b>{len(files)} file(s)</b> in 1 atomic commit...", None)
         ok, info = await commit_files_atomic(
             rec["token"], sess["repo"], sess["branch"], files,
-            commit_msg(sess, f"Upload {len(files)} file(s)"),
+            commit_msg(sess, f"Upload {len(files)} file(s)"), sess=sess,
         )
         prefix = "Done:" if ok else "GitHub error:"
-        await q.message.reply_text(f"<b>{prefix}</b> {esc(info)}", parse_mode=ParseMode.HTML)
+        undo_kb = InlineKeyboardMarkup([[btn(f"↩ {ego_font('Undo Last Commit')}", callback_data="undo_ask", style="danger")]]) if ok else None
+        await q.message.reply_text(f"<b>{prefix}</b> {esc(info)}", parse_mode=ParseMode.HTML, reply_markup=undo_kb)
         return await render_repo_dashboard(q.message, uid, edit=False)
 
     if data.startswith("entry:"):
@@ -2737,12 +2783,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok, info = await commit_files_atomic(
             rec["token"], sess["repo"], sess["branch"],
             [{"path": fpath, "bytes": staged["bytes"]}],
-            commit_msg(sess, f"{action} {fpath}"),
+            commit_msg(sess, f"{action} {fpath}"), sess=sess,
         )
         done_word = {"Replace": "Replaced", "Create": "Created"}.get(action, "Updated")
+        undo_kb = InlineKeyboardMarkup([[btn(f"↩ {ego_font('Undo Last Commit')}", callback_data="undo_ask", style="danger")]]) if ok else None
         await q.message.reply_text(
             f"<b>{done_word + ':' if ok else 'Error:'}</b> {esc(info)}",
             parse_mode=ParseMode.HTML,
+            reply_markup=undo_kb,
         )
         return await show_folder(q.message, uid, sess.get("path", ""), edit=False)
 
@@ -2850,13 +2898,88 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "commits":
         st, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/commits", params={"sha": sess["branch"], "per_page": 8})
         lines = []
+        can_rollback = False
         if st == 200 and isinstance(cdata, list):
+            can_rollback = len(cdata) >= 2
             for c in cdata:
                 sha = c.get("sha", "")[:7]
                 m = esc((c.get("commit", {}).get("message", "") or "").splitlines()[0][:60])
                 lines.append(f"• <code>{sha}</code> — {m}")
-        text = f"<b>Recent Commits ({esc(sess['branch'])})</b>\n\n" + ("\n".join(lines) or "No commits found.")
-        return await _send_or_edit(q.message, text, InlineKeyboardMarkup([[InlineKeyboardButton("Dashboard", callback_data="repo_dash")]]))
+        body = "\n".join(lines) if lines else "<i>No commits found.</i>"
+        text = f"<b>{ego_font('Recent Commits')}</b>  •  <code>{esc(sess['branch'])}</code>\n\n<blockquote>{body}</blockquote>"
+        rows = []
+        if can_rollback:
+            rows.append([btn(f"↩ {ego_font('Rollback Last Commit')}", callback_data="undo_ask", style="danger")])
+        rows.append([btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary")])
+        return await _send_or_edit(q.message, text, InlineKeyboardMarkup(rows))
+
+    if data == "undo_ask":
+        if not sess.get("repo"):
+            return await show_repos(q.message, uid, 0, edit=True)
+        lc = sess.get("last_commit")
+        from_sha = ""
+        to_sha = ""
+        to_msg = ""
+        if lc and lc.get("repo") == sess["repo"] and lc.get("branch") == sess["branch"] and lc.get("prev_sha"):
+            from_sha = lc.get("new_sha", "")
+            to_sha = lc["prev_sha"]
+            to_msg = f"Previous commit before: {lc.get('msg', '')[:50]}"
+        else:
+            st_c, cdata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/commits", params={"sha": sess["branch"], "per_page": 2})
+            if st_c == 200 and isinstance(cdata, list) and len(cdata) >= 2:
+                from_sha = cdata[0].get("sha", "")
+                to_sha = cdata[1].get("sha", "")
+                to_msg = (cdata[1].get("commit", {}).get("message", "") or "").splitlines()[0][:55]
+        if not to_sha:
+            return await _send_or_edit(
+                q.message,
+                f"<b>{ego_font('Rollback Unavailable')}</b>\n\n<blockquote>Need at least 2 commits on <code>{esc(sess['branch'])}</code> to roll back.</blockquote>",
+                InlineKeyboardMarkup([[btn(ego_font("Dashboard"), callback_data="repo_dash", style="primary")]]),
+            )
+        sess["temp"]["pending_undo"] = {
+            "repo": sess["repo"],
+            "branch": sess["branch"],
+            "from_sha": from_sha,
+            "to_sha": to_sha,
+        }
+        kb = InlineKeyboardMarkup([
+            [
+                btn(f"✓ {ego_font('Confirm Rollback')}", callback_data="undo_confirm", style="success"),
+                btn(f"✕ {ego_font('Cancel')}", callback_data="repo_dash", style="danger"),
+            ]
+        ])
+        return await _send_or_edit(
+            q.message,
+            f"<b>⚠️ {ego_font('Confirm Rollback')}</b>\n\n"
+            f"<blockquote><b>{ego_font('Repo')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n"
+            f"<b>{ego_font('Current')}:</b> <code>{esc(from_sha[:7])}</code>\n"
+            f"<b>{ego_font('Restore')}:</b> <code>{esc(to_sha[:7])}</code>\n"
+            f"<i>{esc(to_msg)}</i></blockquote>",
+            kb,
+        )
+
+    if data == "undo_confirm":
+        pu = sess["temp"].pop("pending_undo", None)
+        if not pu:
+            return await render_repo_dashboard(q.message, uid, edit=True)
+        await _send_or_edit(q.message, f"Rolling back <code>{esc(pu['branch'])}</code> to <code>{esc(pu['to_sha'][:7])}</code>...", None)
+        st_r, rdata = await gh_req(
+            rec["token"], "PATCH", f"/repos/{pu['repo']}/git/refs/heads/{pu['branch']}",
+            json_body={"sha": pu["to_sha"], "force": True},
+        )
+        if st_r == 200:
+            sess["last_commit"] = None
+            await q.message.reply_text(
+                f"↩ <b>{ego_font('Rolled Back')}</b>  •  <code>{esc(pu['branch'])}</code> restored to <code>{esc(pu['to_sha'][:7])}</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+        else:
+            msg = rdata.get("message", "") if isinstance(rdata, dict) else ""
+            await q.message.reply_text(
+                f"<b>Rollback failed (HTTP {st_r}):</b> {esc(msg)}",
+                parse_mode=ParseMode.HTML,
+            )
+        return await render_repo_dashboard(q.message, uid, edit=False)
 
     if data == "issues":
         st, idata = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/issues", params={"state": "open", "per_page": 10})
@@ -2949,12 +3072,21 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "dl_zip":
-        await q.message.reply_text("Downloading repository ZIP...")
+        await q.message.reply_text(f"📦 {ego_font('Preparing Repo Backup Zip')}...", parse_mode=ParseMode.HTML)
         st, zbytes = await gh_req(rec["token"], "GET", f"/repos/{sess['repo']}/zipball/{sess['branch']}", raw=True)
         if st == 200 and zbytes:
+            if len(zbytes) > 48 * 1024 * 1024:
+                return await q.message.reply_text(
+                    f"⚠️ <b>ZIP too large for Telegram</b> (<code>{fmt_size(len(zbytes))}</code> &gt; 48 MB limit).",
+                    parse_mode=ParseMode.HTML,
+                )
             bio = io.BytesIO(zbytes)
             bio.name = f"{sess['repo'].split('/')[-1]}-{sess['branch']}.zip"
-            await q.message.reply_document(document=bio, caption=f"<code>{esc(sess['repo'])}</code> ({esc(sess['branch'])})", parse_mode=ParseMode.HTML)
+            await q.message.reply_document(
+                document=bio,
+                caption=f"📦 <b>{ego_font('Repo Backup')}</b>  •  <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)  •  <code>{fmt_size(len(zbytes))}</code>",
+                parse_mode=ParseMode.HTML,
+            )
         else:
             await q.message.reply_text(f"ZIP download failed (HTTP {st}).")
         return
@@ -3154,6 +3286,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await render_repo_dashboard(update.effective_message, uid, edit=False)
         raw = (update.effective_message.text or "").encode("utf-8")
         warnings = analyze_file_safety(target["path"], raw)
+        old_bytes = await fetch_current_file_bytes(rec["token"], sess["repo"], sess["branch"], target["path"])
+        diff_line = compute_diff_summary(old_bytes, raw)
         sess["temp"]["staged_edit"] = {
             "path": target["path"],
             "bytes": raw,
@@ -3166,6 +3300,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             action="Update",
             old_size=int(target.get("size") or 0),
             warnings=warnings,
+            diff_line=diff_line,
         )
         return await update.effective_message.reply_text(
             card_text, parse_mode=ParseMode.HTML, reply_markup=card_kb
@@ -3392,6 +3527,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tg_file = await doc.get_file()
         raw = bytes(await tg_file.download_as_bytearray())
         warnings = analyze_file_safety(target["path"], raw, uploaded_name=orig_up)
+        old_bytes = await fetch_current_file_bytes(rec["token"], sess["repo"], sess["branch"], target["path"])
+        diff_line = compute_diff_summary(old_bytes, raw)
         sess["temp"]["staged_edit"] = {
             "path": target["path"],
             "bytes": raw,
@@ -3405,6 +3542,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             old_size=int(target.get("size") or 0),
             uploaded_name=orig_up,
             warnings=warnings,
+            diff_line=diff_line,
         )
         return await update.effective_message.reply_text(
             card_text, parse_mode=ParseMode.HTML, reply_markup=card_kb
@@ -3517,7 +3655,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v6.5 Smart Guard Online")
+        self.wfile.write(b"EGO-GITBOT v7.0 Apex Edition Online")
 
     def log_message(self, format, *args):
         return
@@ -3578,7 +3716,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v6.5 (Smart Guard Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v7.0 (Apex Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

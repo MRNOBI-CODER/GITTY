@@ -37,6 +37,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import quote
 
 import aiohttp
+try:
+    from pymongo import MongoClient
+except Exception:
+    MongoClient = None
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -81,6 +85,9 @@ LOGGER_ID = int(os.getenv("LOGGER_ID", "0").strip() or "0")
 GITHUB_TOKEN = (os.getenv("GITHUB_TOKEN") or os.getenv("OWNER_GITHUB_TOKEN") or "").strip()
 GITHUB_USERNAME = (os.getenv("GITHUB_USERNAME") or os.getenv("OWNER_GITHUB_USER") or "MRNOBI-CODER").strip()
 DEFAULT_LANG = (os.getenv("DEFAULT_LANG") or "en").strip().lower()
+MONGO_URI = (os.getenv("MONGO_URI") or os.getenv("MONGO_DB_URI") or os.getenv("MONGODB_URI") or "").strip()
+MONGO_DB_NAME = (os.getenv("MONGO_DB_NAME") or "ego_gitbot").strip()
+_MONGO_DB = None
 _OWNER_LOGGED_OUT = False
 _OWNER_GH_LOGIN = GITHUB_USERNAME
 PORT = int(os.getenv("PORT", "8080"))
@@ -307,6 +314,143 @@ def init_db():
         if "banned" not in cols:
             conn.execute("ALTER TABLE bot_users ADD COLUMN banned INTEGER DEFAULT 0")
         conn.commit()
+    cloud_restore_db()
+
+
+def _cloud_bg(fn, *args):
+    if _MONGO_DB is None:
+        return
+    def _runner():
+        try:
+            fn(*args)
+        except Exception as exc:
+            log.warning("Cloud DB sync error: %s", exc)
+    threading.Thread(target=_runner, daemon=True).start()
+
+
+def _cloud_upsert_user(uid: int):
+    if _MONGO_DB is None:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT user_id, gh_login, enc_token, updated_at FROM users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+    if row:
+        _MONGO_DB["users"].update_one(
+            {"_id": int(row[0])},
+            {"$set": {"user_id": int(row[0]), "gh_login": row[1], "enc_token": row[2], "updated_at": row[3]}},
+            upsert=True,
+        )
+
+
+def _cloud_delete_user(uid: int):
+    if _MONGO_DB is None:
+        return
+    _MONGO_DB["users"].delete_one({"_id": int(uid)})
+
+
+def _cloud_upsert_bot_user(uid: int):
+    if _MONGO_DB is None:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM bot_users WHERE user_id=?", (uid,)).fetchone()
+    if row:
+        doc = dict(row)
+        _MONGO_DB["bot_users"].update_one({"_id": int(uid)}, {"$set": doc}, upsert=True)
+
+
+def _cloud_upsert_setting(key: str, value: str | None):
+    if _MONGO_DB is None:
+        return
+    if value is None:
+        _MONGO_DB["settings"].delete_one({"_id": key})
+    else:
+        _MONGO_DB["settings"].update_one({"_id": key}, {"$set": {"key": key, "value": value}}, upsert=True)
+
+
+def cloud_restore_db():
+    """Connect to MongoDB (if MONGO_URI is set) and restore ALL users, settings & tokens into SQLite."""
+    global _MONGO_DB
+    if not MONGO_URI:
+        return
+    if MongoClient is None:
+        log.warning("MONGO_URI is set, but pymongo is not installed! Add pymongo & dnspython to requirements.txt.")
+        return
+    try:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=6000)
+        client.admin.command("ping")
+        db = client[MONGO_DB_NAME]
+        _MONGO_DB = db
+        u_cnt = bu_cnt = s_cnt = 0
+        with sqlite3.connect(DB_PATH) as conn:
+            for doc in db["users"].find():
+                uid = doc.get("user_id", doc.get("_id"))
+                enc = doc.get("enc_token")
+                if uid is not None and enc:
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, gh_login, enc_token, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                          gh_login=excluded.gh_login,
+                          enc_token=excluded.enc_token,
+                          updated_at=excluded.updated_at
+                        """,
+                        (int(uid), doc.get("gh_login", ""), enc, doc.get("updated_at") or ""),
+                    )
+                    u_cnt += 1
+            for doc in db["bot_users"].find():
+                uid = doc.get("user_id", doc.get("_id"))
+                if uid is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO bot_users (
+                            user_id, first_name, username, lang, joined_at,
+                            last_repo, last_branch, skip_ci, ai_provider, enc_ai_key, banned
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                          first_name=excluded.first_name,
+                          username=excluded.username,
+                          lang=excluded.lang,
+                          last_repo=excluded.last_repo,
+                          last_branch=excluded.last_branch,
+                          skip_ci=excluded.skip_ci,
+                          ai_provider=excluded.ai_provider,
+                          enc_ai_key=excluded.enc_ai_key,
+                          banned=excluded.banned
+                        """,
+                        (
+                            int(uid),
+                            doc.get("first_name", ""),
+                            doc.get("username", ""),
+                            doc.get("lang", ""),
+                            doc.get("joined_at") or "",
+                            doc.get("last_repo", ""),
+                            doc.get("last_branch", "main"),
+                            int(doc.get("skip_ci") or 0),
+                            doc.get("ai_provider", ""),
+                            doc.get("enc_ai_key", ""),
+                            int(doc.get("banned") or 0),
+                        ),
+                    )
+                    bu_cnt += 1
+            for doc in db["settings"].find():
+                k = doc.get("key", doc.get("_id"))
+                v = doc.get("value")
+                if k and v is not None:
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (str(k), str(v)),
+                    )
+                    s_cnt += 1
+            conn.commit()
+        log.info("MongoDB Cloud Sync ACTIVE — restored %s tokens, %s users, %s settings", u_cnt, bu_cnt, s_cnt)
+    except Exception as exc:
+        _MONGO_DB = None
+        log.warning("MongoDB Cloud Sync failed (falling back to local SQLite): %s", exc)
 
 
 
@@ -328,6 +472,7 @@ def set_banned(uid: int, flag: bool):
             (uid, 1 if flag else 0),
         )
         conn.commit()
+    _cloud_bg(_cloud_upsert_bot_user, uid)
 
 
 def count_banned() -> int:
@@ -392,6 +537,7 @@ def touch_bot_user(user) -> bool:
             (user.id, user.first_name or "", user.username or ""),
         )
         conn.commit()
+    _cloud_bg(_cloud_upsert_bot_user, user.id)
     return not existed
 
 
@@ -446,7 +592,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v7.1</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v7.2</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -493,6 +639,7 @@ def save_user_prefs(uid: int, repo: str | None = None, branch: str | None = None
         if skip_ci is not None:
             conn.execute("UPDATE bot_users SET skip_ci=? WHERE user_id=?", (1 if skip_ci else 0, uid))
         conn.commit()
+    _cloud_bg(_cloud_upsert_bot_user, uid)
 
 
 def load_user_prefs(uid: int) -> dict:
@@ -528,6 +675,7 @@ def set_user_lang(uid: int, lang: str):
             (uid, lang),
         )
         conn.commit()
+    _cloud_bg(_cloud_upsert_bot_user, uid)
 
 
 def get_all_bot_user_ids() -> list[int]:
@@ -552,6 +700,7 @@ def set_setting(key: str, value: str | None):
                 (key, value),
             )
         conn.commit()
+    _cloud_bg(_cloud_upsert_setting, key, value)
 
 
 def get_setting(key: str) -> str | None:
@@ -579,6 +728,7 @@ def save_user_token(user_id: int, gh_login: str, token: str):
             (user_id, gh_login, enc),
         )
         conn.commit()
+    _cloud_bg(_cloud_upsert_user, user_id)
 
 
 def get_user_record(user_id: int):
@@ -603,6 +753,7 @@ def delete_user_record(user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
         conn.commit()
+    _cloud_bg(_cloud_delete_user, user_id)
 
 
 def count_users() -> int:
@@ -908,7 +1059,8 @@ def owner_panel_text() -> str:
         f"{ego_font('Server Ai')}: <code>{srv_ai}</code>\n"
         f"{ego_font('Start Banner')}: <code>{has_pic}</code>  •  {ego_font('Maint')}: <code>{maint}</code>\n"
         f"{ego_font('Logger')}: <code>{get_logger_id() or 'OFF'}</code>  •  {ego_font('Log Pic')}: <code>{'SET' if get_setting('logger_media_id') else 'OFF'}</code>\n"
-        f"{ego_font('Db Size')}: <code>{db_kb} KB</code>  •  {ego_font('Uptime')}: <code>{fmt_uptime()}</code>"
+        f"{ego_font('Cloud Db')}: <code>{'MongoDB ✓' if _MONGO_DB is not None else 'Local SQLite'}</code>  •  {ego_font('Db')}: <code>{db_kb} KB</code>\n"
+        f"{ego_font('Uptime')}: <code>{fmt_uptime()}</code>"
         f"</blockquote>\n\n"
         f"<b>{ego_font('Commands')}:</b> <code>/owner</code>  <code>/broadcast</code>  <code>/users</code>  <code>/ban</code>  <code>/unban</code>  <code>/maint</code>  <code>/backup</code>  <code>/setlogger</code>"
     )
@@ -1749,6 +1901,7 @@ def save_user_ai_key(uid: int, provider: str, key: str):
             (provider, enc, uid),
         )
         conn.commit()
+    _cloud_bg(_cloud_upsert_bot_user, uid)
 
 
 def get_user_ai_key(uid: int) -> tuple[str, str]:
@@ -3663,7 +3816,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v7.1 Apex Persistent Online")
+        self.wfile.write(b"EGO-GITBOT v7.2 Cloud Sync Online")
 
     def log_message(self, format, *args):
         return
@@ -3736,7 +3889,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v7.1 (Apex Persistent Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v7.2 (Cloud Sync Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

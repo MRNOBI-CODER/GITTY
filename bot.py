@@ -1402,7 +1402,8 @@ def analyze_file_safety(target_path: str, raw_bytes: bytes, uploaded_name: str |
 
     # 2. Empty file or binary data uploaded into a text/code file
     if len(raw_bytes) == 0:
-        warnings.append(f"⚠️ <b>Empty file:</b> <code>{esc(target_base)}</code> is 0 B")
+        if target_base.lower() not in ("__init__.py", ".gitkeep", ".keep", ".nojekyll"):
+            warnings.append(f"⚠️ <b>Empty file:</b> <code>{esc(target_base)}</code> is 0 B")
         return warnings
 
     is_binary = b"\x00" in raw_bytes[:512]
@@ -2786,6 +2787,29 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="repos:0")]]),
         )
 
+    if data == "qpick_menu":
+        if not rec:
+            return await send_home_screen(q.message, uid, edit=True)
+        repos = sess.get("cached_repos") or []
+        if not repos:
+            st, rdata = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+            if st == 200 and isinstance(rdata, list):
+                repos = rdata
+                sess["cached_repos"] = repos
+        total_p = len(sess.get("pending_files") or [])
+        kb_rows = []
+        for idx, r in enumerate(repos[:8]):
+            tag = "🔒" if r.get("private") else "🌐"
+            cur = " ✓" if r.get("full_name") == sess.get("repo") else ""
+            kb_rows.append([btn(f"{tag} {r['name']}{cur}", callback_data=f"qpick:{idx}")])
+        kb_rows.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
+        return await _send_or_edit(
+            q.message,
+            f"<b>⇄ {ego_font('Choose Repository')}</b>  •  <code>{total_p} file(s) queued</code>\n\n"
+            "<blockquote>Select which repository to sync these files into:</blockquote>",
+            InlineKeyboardMarkup(kb_rows),
+        )
+
     if data.startswith("qpick:"):
         if not rec:
             return await send_home_screen(q.message, uid, edit=True)
@@ -2815,7 +2839,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     [btn(f"✓ {ego_font(done_lbl)}", callback_data="upload_done", style="success")],
                     [btn(f"⚡ {ego_font('Full Mirror Replace')}", callback_data="upload_mirror_ask", style="primary")],
                     [btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")],
-                    [btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")],
+                    [btn(f"⇄ {ego_font('Switch Repo')}", callback_data="qpick_menu"), btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")],
                 ]
                 head_icon = "⚠️" if q_warnings else "✓"
                 sync_block = (f"\n{sync_line}") if sync_line else ""
@@ -3864,28 +3888,31 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _queue_file(dest, raw)
         added = 1
 
+    was_in_upload_mode = sess.get("awaiting") == "upload_queue"
     sess["awaiting"] = "upload_queue"
     total_p = len(sess["pending_files"])
     preview = "\n".join(f"• <code>{esc(f['path'])}</code>" for f in sess["pending_files"][-6:])
     if total_p > 6:
         preview = f"<i>({total_p - 6} earlier queued)</i>\n" + preview
 
-    # Smart Quick-Pick if user sent a file before choosing a repo
-    if not sess.get("repo") and not sess["temp"].get("create_repo_after"):
+    # Always show Repo Picker when no repo is active OR when a ZIP is dropped outside active Upload mode
+    if (not sess.get("repo") or (is_zip_drop and not was_in_upload_mode)) and not sess["temp"].get("create_repo_after"):
         repos = sess.get("cached_repos") or []
         if not repos:
-            st, data = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
-            if st == 200 and isinstance(data, list):
-                repos = data
+            st, rdata = await gh_req(rec["token"], "GET", "/user/repos", params={"per_page": 100, "sort": "updated"})
+            if st == 200 and isinstance(rdata, list):
+                repos = rdata
                 sess["cached_repos"] = repos
         kb_rows = []
         for idx, r in enumerate(repos[:8]):
             tag = "🔒" if r.get("private") else "🌐"
-            kb_rows.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"qpick:{idx}")])
-        kb_rows.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
+            cur = " ✓" if r.get("full_name") == sess.get("repo") else ""
+            kb_rows.append([btn(f"{tag} {r['name']}{cur}", callback_data=f"qpick:{idx}")])
+        kb_rows.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
         return await update.effective_message.reply_text(
-            f"<b>+{added} file(s) queued • {total_p} pending</b>{stripped_note}\n{preview}\n\n"
-            "Pick a repository to upload to:",
+            f"<b>📦 {ego_font('Choose Repository')}</b>  •  <code>+{added} • {total_p} pending</code>{stripped_note}\n\n"
+            f"<blockquote>{preview}</blockquote>\n"
+            "Pick which repository to sync into:",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(kb_rows),
         )
@@ -3927,7 +3954,10 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb_btns.append([btn(f"⚡ {ego_font('Full Mirror Replace')}", callback_data="upload_mirror_ask", style="primary")])
     if not is_new_repo:
         kb_btns.append([btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")])
-    kb_btns.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
+    if not is_new_repo:
+        kb_btns.append([btn(f"⇄ {ego_font('Switch Repo')}", callback_data="qpick_menu"), btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
+    else:
+        kb_btns.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
     kb = InlineKeyboardMarkup(kb_btns)
     head_icon = "⚠️" if q_warnings else "↑"
     hint_line = (

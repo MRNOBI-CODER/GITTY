@@ -592,7 +592,7 @@ async def log_bot_started(bot):
         f"<b>⚡ {ego_font('Bot Started')}  •  𝐄ɢᴏ 𝐆ɪᴛ𝐁ᴏᴛ</b>\n\n"
         f"<blockquote>"
         f"{ego_font('Bot')}: <b>{bot_name}</b> (<code>{bot_un}</code>)\n"
-        f"{ego_font('Version')}: <code>v7.2</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
+        f"{ego_font('Version')}: <code>v7.3</code>  •  {ego_font('Ai')}: <code>{ai_lbl}</code>\n"
         f"{ego_font('Users')}: <code>{count_bot_users()}</code>  •  {ego_font('GitHub Linked')}: <code>{count_users()}</code>\n"
         f"{ego_font('Time')}: <code>{ts}</code>"
         f"</blockquote>"
@@ -1523,10 +1523,60 @@ def build_confirm_edit_card(
     return text, kb
 
 
+def _is_zip_junk(raw_path: str) -> bool:
+    """Filter out OS/git/cache junk files inside ZIP archives."""
+    norm = raw_path.replace("\\", "/").strip("/")
+    if not norm:
+        return True
+    parts = norm.split("/")
+    for p in parts:
+        pl = p.lower()
+        if pl in ("__macosx", ".git", "__pycache__", ".ds_store", "thumbs.db", ".idea"):
+            return True
+    if norm.lower().endswith((".pyc", ".pyo")):
+        return True
+    return False
+
+
+async def analyze_repo_sync_diff(token: str, repo: str, branch: str, pending_files: list[dict]) -> dict | None:
+    """Compare pending files against live GitHub branch tree (replace / add / remove)."""
+    try:
+        st, tdata = await gh_req(
+            token, "GET", f"/repos/{repo}/git/trees/{branch}", params={"recursive": "1"}
+        )
+        if st != 200 or not isinstance(tdata, dict) or not isinstance(tdata.get("tree"), list):
+            return None
+        repo_paths = {
+            item["path"]
+            for item in tdata["tree"]
+            if item.get("type") == "blob" and item.get("path")
+        }
+        pend_paths = {f["path"] for f in pending_files if f.get("path")}
+        return {
+            "replace": sorted(pend_paths & repo_paths),
+            "add": sorted(pend_paths - repo_paths),
+            "remove": sorted(repo_paths - pend_paths),
+        }
+    except Exception:
+        return None
+
+
+def fmt_sync_plan(diff: dict | None) -> str:
+    if not diff:
+        return ""
+    r_n = len(diff["replace"])
+    a_n = len(diff["add"])
+    d_n = len(diff["remove"])
+    return (
+        f"📊 <b>{ego_font('Sync Plan')}:</b> "
+        f"<code>~{r_n} replace</code>  •  <code>+{a_n} add</code>  •  <code>-{d_n} old</code>"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Git Tree Bulk Atomic Commit
 # ---------------------------------------------------------------------------
-async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str, sess: dict | None = None) -> tuple[bool, str]:
+async def commit_files_atomic(token: str, repo: str, branch: str, files: list[dict], message: str, sess: dict | None = None, mirror: bool = False) -> tuple[bool, str]:
     st_ref, ref_data = await gh_req(token, "GET", f"/repos/{repo}/git/ref/heads/{branch}")
     if st_ref != 200:
         return False, f"Branch ref failed (HTTP {st_ref})"
@@ -1546,7 +1596,8 @@ async def commit_files_atomic(token: str, repo: str, branch: str, files: list[di
             return False, f"Blob failed for {item['path']} (HTTP {st_b}): {b_data.get('message', '')}"
         tree_items.append({"path": item["path"], "mode": "100644", "type": "blob", "sha": b_data["sha"]})
 
-    st_t, t_data = await gh_req(token, "POST", f"/repos/{repo}/git/trees", json_body={"base_tree": base_tree, "tree": tree_items})
+    tree_payload = {"tree": tree_items} if mirror else {"base_tree": base_tree, "tree": tree_items}
+    st_t, t_data = await gh_req(token, "POST", f"/repos/{repo}/git/trees", json_body=tree_payload)
     if st_t not in (200, 201):
         return False, f"Tree failed (HTTP {st_t}): {t_data.get('message', '')}"
 
@@ -2748,6 +2799,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_user_prefs(uid, repo=sess["repo"], branch=sess["branch"])
             total_p = len(sess.get("pending_files") or [])
             if total_p:
+                diff = await analyze_repo_sync_diff(rec["token"], sess["repo"], sess["branch"], sess["pending_files"])
+                sync_line = fmt_sync_plan(diff)
                 preview = "\n".join(f"• <code>{esc(f['path'])}</code>" for f in sess["pending_files"][:6])
                 if total_p > 6:
                     preview += f"\n<i>...and {total_p - 6} more</i>"
@@ -2757,19 +2810,22 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         if w not in q_warnings:
                             q_warnings.append(w)
                 warn_block = ("\n\n" + "\n".join(q_warnings[:5])) if q_warnings else ""
-                done_lbl = f"Confirm Anyway ({total_p})" if q_warnings else f"Confirm Upload ({total_p})"
-                kb = InlineKeyboardMarkup([
+                done_lbl = f"Confirm Anyway ({total_p})" if q_warnings else f"Smart Sync ({total_p})"
+                kb_rows = [
                     [btn(f"✓ {ego_font(done_lbl)}", callback_data="upload_done", style="success")],
+                    [btn(f"⚡ {ego_font('Full Mirror Replace')}", callback_data="upload_mirror_ask", style="primary")],
                     [btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")],
                     [btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")],
-                ])
+                ]
                 head_icon = "⚠️" if q_warnings else "✓"
+                sync_block = (f"\n{sync_line}") if sync_line else ""
                 return await _send_or_edit(
                     q.message,
                     f"<b>{head_icon} {ego_font('Confirm Upload')}</b>\n\n"
-                    f"<blockquote><b>{ego_font('Target')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n"
-                    f"{preview}{warn_block}</blockquote>\nTap <b>Confirm</b> to commit.",
-                    kb,
+                    f"<blockquote><b>{ego_font('Target')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)"
+                    f"{sync_block}\n{preview}{warn_block}</blockquote>\n"
+                    "<b>Smart Sync</b> updates/adds only • <b>Full Mirror</b> replaces entire repo cleanly.",
+                    InlineKeyboardMarkup(kb_rows),
                 )
             return await render_repo_dashboard(q.message, uid, edit=True)
 
@@ -2886,6 +2942,58 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             commit_msg(sess, f"Upload {len(files)} file(s)"), sess=sess,
         )
         prefix = "Done:" if ok else "GitHub error:"
+        undo_kb = InlineKeyboardMarkup([[btn(f"↩ {ego_font('Undo Last Commit')}", callback_data="undo_ask", style="danger")]]) if ok else None
+        await q.message.reply_text(f"<b>{prefix}</b> {esc(info)}", parse_mode=ParseMode.HTML, reply_markup=undo_kb)
+        return await render_repo_dashboard(q.message, uid, edit=False)
+
+    if data == "upload_mirror_ask":
+        files = list(sess.get("pending_files") or [])
+        if not files or not sess.get("repo"):
+            return await render_repo_dashboard(q.message, uid, edit=True)
+        diff = await analyze_repo_sync_diff(rec["token"], sess["repo"], sess["branch"], files)
+        r_n = len(diff["replace"]) if diff else 0
+        a_n = len(diff["add"]) if diff else len(files)
+        rem = diff["remove"] if diff else []
+        d_n = len(rem)
+        rem_preview = ""
+        if rem:
+            shown = "\n".join(f"• <code>-{esc(p)}</code>" for p in rem[:8])
+            more = f"\n<i>...and {d_n - 8} more old file(s)</i>" if d_n > 8 else ""
+            rem_preview = f"\n\n<b>{ego_font('Will Remove Old Files')}:</b>\n{shown}{more}"
+        kb = InlineKeyboardMarkup([
+            [
+                btn(f"⚡ {ego_font('Confirm Full Replace')}", callback_data="upload_mirror_confirm", style="success"),
+                btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger"),
+            ]
+        ])
+        return await _send_or_edit(
+            q.message,
+            f"<b>⚠️ {ego_font('Confirm Full Repo Replace')}</b>\n\n"
+            f"<blockquote><b>{ego_font('Target')}:</b> <code>{esc(sess['repo'])}</code> (<code>{esc(sess['branch'])}</code>)\n"
+            f"📊 <code>~{r_n} replace</code>  •  <code>+{a_n} add</code>  •  <code>-{d_n} removed</code>"
+            f"{rem_preview}\n\n"
+            f"<i>1 atomic commit — ↩ Undo Rollback stays available after push.</i></blockquote>",
+            kb,
+        )
+
+    if data == "upload_mirror_confirm":
+        files = list(sess.get("pending_files") or [])
+        sess["awaiting"] = None
+        sess["pending_files"] = []
+        sess["temp"] = {}
+        if not files or not sess.get("repo"):
+            return await render_repo_dashboard(q.message, uid, edit=True)
+        await _send_or_edit(
+            q.message,
+            f"⚡ Mirror-replacing <code>{esc(sess['repo'])}</code> with <b>{len(files)} file(s)</b> in 1 atomic commit...",
+            None,
+        )
+        ok, info = await commit_files_atomic(
+            rec["token"], sess["repo"], sess["branch"], files,
+            commit_msg(sess, f"Full ZIP mirror sync ({len(files)} files)"),
+            sess=sess, mirror=True,
+        )
+        prefix = "Mirror Synced:" if ok else "GitHub error:"
         undo_kb = InlineKeyboardMarkup([[btn(f"↩ {ego_font('Undo Last Commit')}", callback_data="undo_ask", style="danger")]]) if ok else None
         await q.message.reply_text(f"<b>{prefix}</b> {esc(info)}", parse_mode=ParseMode.HTML, reply_markup=undo_kb)
         return await render_repo_dashboard(q.message, uid, edit=False)
@@ -3717,15 +3825,28 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     added = 0
     stripped_note = ""
+    def _queue_file(dest_path: str, file_bytes: bytes):
+        for idx_p, existing in enumerate(sess["pending_files"]):
+            if existing["path"] == dest_path:
+                sess["pending_files"][idx_p] = {"path": dest_path, "bytes": file_bytes}
+                return
+        sess["pending_files"].append({"path": dest_path, "bytes": file_bytes})
+
+    is_zip_drop = False
     if cleaned.lower().endswith(".zip") and zipfile.is_zipfile(io.BytesIO(raw)):
+        is_zip_drop = True
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-            file_infos = [
-                info for info in zf.infolist()
-                if not info.is_dir() and not info.filename.startswith("__MACOSX/")
-            ]
+            all_entries = [info for info in zf.infolist() if not info.is_dir()]
+            file_infos = [info for info in all_entries if not _is_zip_junk(info.filename)]
+            junk_skipped = len(all_entries) - len(file_infos)
             drop_root = strip_zip_wrapper([info.filename for info in file_infos])
+            notes = []
             if drop_root:
-                stripped_note = " <i>(wrapper folder stripped)</i>"
+                notes.append("wrapper stripped")
+            if junk_skipped:
+                notes.append(f"{junk_skipped} junk skipped")
+            if notes:
+                stripped_note = f" <i>({', '.join(notes)})</i>"
             for info in file_infos:
                 raw_parts = info.filename.strip("/").split("/")
                 if drop_root and len(raw_parts) > 1:
@@ -3735,11 +3856,12 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     for i, pt in enumerate(raw_parts)
                 ]
                 dest = "/".join([pt for pt in [prefix] + parts if pt])
-                sess["pending_files"].append({"path": dest, "bytes": zf.read(info.filename)})
-                added += 1
+                if dest and not _is_zip_junk(dest):
+                    _queue_file(dest, zf.read(info.filename))
+                    added += 1
     else:
         dest = f"{prefix}/{cleaned}" if prefix else cleaned
-        sess["pending_files"].append({"path": dest, "bytes": raw})
+        _queue_file(dest, raw)
         added = 1
 
     sess["awaiting"] = "upload_queue"
@@ -3757,7 +3879,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 repos = data
                 sess["cached_repos"] = repos
         kb_rows = []
-        for idx, r in enumerate(repos[:5]):
+        for idx, r in enumerate(repos[:8]):
             tag = "🔒" if r.get("private") else "🌐"
             kb_rows.append([InlineKeyboardButton(f"{tag} {r['name']}", callback_data=f"qpick:{idx}")])
         kb_rows.append([btn(ego_font("Cancel"), callback_data="upload_cancel", style="danger")])
@@ -3775,12 +3897,19 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 q_warnings.append(w)
 
     is_new_repo = bool(sess["temp"].get("create_repo_after"))
+    sync_block = ""
+    if not is_new_repo and sess.get("repo"):
+        diff = await analyze_repo_sync_diff(rec["token"], sess["repo"], sess["branch"], sess["pending_files"])
+        sync_line = fmt_sync_plan(diff)
+        if sync_line:
+            sync_block = f"\n{sync_line}"
+
     if is_new_repo:
         done_lbl = "Confirm — Create Repo"
     elif q_warnings:
         done_lbl = f"Confirm Anyway ({total_p})"
     else:
-        done_lbl = f"Confirm Upload ({total_p})"
+        done_lbl = f"Smart Sync ({total_p})" if (is_zip_drop or total_p > 1) else f"Confirm Upload ({total_p})"
 
     target_lbl = (
         f"<b>{ego_font('New Repo')}:</b> <code>{esc(sess['temp'].get('new_repo_name', ''))}</code>"
@@ -3794,15 +3923,22 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             warn_block += f"\n<i>...and {len(q_warnings) - 5} more warning(s)</i>"
 
     kb_btns = [[btn(f"✓ {ego_font(done_lbl)}", callback_data="upload_done", style="success")]]
+    if not is_new_repo and (is_zip_drop or total_p > 1):
+        kb_btns.append([btn(f"⚡ {ego_font('Full Mirror Replace')}", callback_data="upload_mirror_ask", style="primary")])
     if not is_new_repo:
         kb_btns.append([btn(f"✦ {ego_font('Ai Commit & Upload')}", callback_data="upload_ai_done", style="primary")])
     kb_btns.append([btn(f"✕ {ego_font('Cancel')}", callback_data="upload_cancel", style="danger")])
     kb = InlineKeyboardMarkup(kb_btns)
     head_icon = "⚠️" if q_warnings else "↑"
+    hint_line = (
+        "<b>Smart Sync</b> updates/adds only • <b>Full Mirror</b> replaces entire repo cleanly."
+        if (not is_new_repo and (is_zip_drop or total_p > 1))
+        else "Send more files or tap <b>Confirm</b>."
+    )
     await update.effective_message.reply_text(
         f"<b>{head_icon} {ego_font('Upload Queue')}</b>  •  <code>+{added} • {total_p} pending</code>{stripped_note}\n\n"
-        f"<blockquote>{target_lbl}\n{preview}{warn_block}</blockquote>\n"
-        "Send more files or tap <b>Confirm</b>.",
+        f"<blockquote>{target_lbl}{sync_block}\n{preview}{warn_block}</blockquote>\n"
+        f"{hint_line}",
         parse_mode=ParseMode.HTML,
         reply_markup=kb,
     )
@@ -3816,7 +3952,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"EGO-GITBOT v7.2 Cloud Sync Online")
+        self.wfile.write(b"EGO-GITBOT v7.3 Smart Mirror Online")
 
     def log_message(self, format, *args):
         return
@@ -3889,7 +4025,7 @@ def main():
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
-    log.info("EGO-GITBOT v7.2 (Cloud Sync Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
+    log.info("EGO-GITBOT v7.3 (Smart Mirror Edition) started! OWNER_ID=%s LOGGER_ID=%s PORT=%s", OWNER_ID, get_logger_id(), PORT)
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
